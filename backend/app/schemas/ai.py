@@ -80,9 +80,9 @@ class EndpointProbeResponse(BaseModel):
 class AIGenerateCasesRequest(BaseModel):
     count: int = Field(
         default=6,
-        ge=5,
+        ge=3,
         le=8,
-        description="期望生成的用例条数（5~8 条）",
+        description="期望生成的用例条数（3~8 条）",
     )
     extra_requirement: str | None = Field(
         default=None,

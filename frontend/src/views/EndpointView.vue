@@ -764,6 +764,8 @@ const keyword = ref('')
 const filterMethod = ref('')
 const currentPage = ref(1)
 const pageSize = ref(10)
+const endpointTableRef = ref(null)
+const selectedEndpoints = ref([])
 
 const endpointDialogVisible = ref(false)
 const editingEndpointId = ref(null)
@@ -815,6 +817,44 @@ const aiPreviewCases = ref([])
 const selectedAiCases = ref([])
 const aiTableRef = ref(null)
 
+const MAX_BATCH_ENDPOINTS = 10
+const BATCH_CONCURRENCY = 2
+const batchAiDrawerVisible = ref(false)
+const batchRunning = ref(false)
+const batchAborted = ref(false)
+const batchSaving = ref(false)
+const batchItems = ref([])
+const batchExpandedIds = ref([])
+const batchForm = reactive({
+  count: 4,
+  model: '',
+  extra_requirement: '',
+})
+
+const batchSuccessCount = computed(
+  () => batchItems.value.filter((i) => i.status === 'success').length
+)
+const batchFailedCount = computed(
+  () => batchItems.value.filter((i) => i.status === 'error').length
+)
+const batchCompletedCount = computed(
+  () => batchItems.value.filter((i) => ['success', 'error', 'cancelled'].includes(i.status)).length
+)
+const batchProgressPercent = computed(() => {
+  if (!batchItems.value.length) return 0
+  return Math.round((batchCompletedCount.value / batchItems.value.length) * 100)
+})
+const totalBatchSelectedCases = computed(() => {
+  const list = []
+  for (const item of batchItems.value) {
+    if (item.status !== 'success') continue
+    for (const c of item.cases) {
+      if (c._selected) list.push(c)
+    }
+  }
+  return list
+})
+
 const filteredEndpoints = computed(() => {
   const kw = keyword.value.trim().toLowerCase()
   return endpoints.value.filter((ep) => {
@@ -861,6 +901,8 @@ function categoryLabel(category) {
 
 async function fetchEndpoints() {
   currentPage.value = 1
+  if (endpointTableRef.value) endpointTableRef.value.clearSelection()
+  selectedEndpoints.value = []
   if (!projectState.currentProjectId) {
     endpoints.value = []
     return
@@ -1123,6 +1165,181 @@ async function saveSelectedAiCases() {
     aiSaving.value = false
   }
 }
+
+function handleEndpointSelectionChange(rows) {
+  selectedEndpoints.value = rows
+}
+
+function batchStatusTagType(status) {
+  const map = {
+    pending: 'info',
+    running: 'warning',
+    success: 'success',
+    error: 'danger',
+    cancelled: 'info',
+  }
+  return map[status] || 'info'
+}
+
+function batchStatusLabel(status) {
+  const map = {
+    pending: '等待中',
+    running: '生成中',
+    success: '已完成',
+    error: '失败',
+    cancelled: '已中止',
+  }
+  return map[status] || status
+}
+
+async function openBatchAiDrawer() {
+  if (!selectedEndpoints.value.length) return
+  if (selectedEndpoints.value.length > MAX_BATCH_ENDPOINTS) {
+    ElMessage.warning(
+      `为控制响应耗时与 Token 消耗，单次最多批量生成 ${MAX_BATCH_ENDPOINTS} 个接口（当前已选 ${selectedEndpoints.value.length} 个）`
+    )
+    return
+  }
+
+  // 登录类接口自动排在前面，便于生成后用例按依赖顺序排列
+  const ordered = [...selectedEndpoints.value].sort((a, b) => {
+    const aLogin = a.path.toLowerCase().includes('login') ? 0 : 1
+    const bLogin = b.path.toLowerCase().includes('login') ? 0 : 1
+    return aLogin - bLogin || a.id - b.id
+  })
+
+  batchItems.value = ordered.map((ep, idx) => ({
+    orderOffset: idx * 100,
+    endpoint: ep,
+    status: 'pending',
+    error: '',
+    cases: [],
+  }))
+  batchExpandedIds.value = []
+  batchAborted.value = false
+  batchForm.count = 4
+  batchForm.extra_requirement = ''
+  batchAiDrawerVisible.value = true
+
+  try {
+    const cfg = await aiApi.getConfig()
+    aiConfig.value = cfg
+    if (!batchForm.model) {
+      batchForm.model = cfg.default_model
+    }
+  } catch {
+    // 忽略配置拉取失败
+  }
+}
+
+async function runSingleBatchItem(item) {
+  item.status = 'running'
+  item.error = ''
+  try {
+    const res = await endpointsApi.aiGenerateCases(item.endpoint.id, {
+      count: batchForm.count,
+      extra_requirement: batchForm.extra_requirement.trim() || null,
+      model: batchForm.model.trim() || null,
+    })
+    item.cases = (res.cases || []).map((c, idx) => ({
+      ...c,
+      order_index: item.orderOffset + (idx + 1) * 10,
+      _selected: true,
+    }))
+    item.status = 'success'
+    if (!batchExpandedIds.value.includes(item.endpoint.id)) {
+      batchExpandedIds.value.push(item.endpoint.id)
+    }
+  } catch (err) {
+    item.status = 'error'
+    item.error = err?.response?.data?.detail || err?.message || '请求失败'
+    if (!batchExpandedIds.value.includes(item.endpoint.id)) {
+      batchExpandedIds.value.push(item.endpoint.id)
+    }
+  }
+}
+
+async function startBatchAiGenerate() {
+  const queue = batchItems.value.filter((i) => i.status !== 'success')
+  if (!queue.length) {
+    ElMessage.info('所有选中接口均已生成完毕')
+    return
+  }
+
+  for (const item of queue) {
+    item.status = 'pending'
+    item.error = ''
+  }
+
+  batchRunning.value = true
+  batchAborted.value = false
+  let cursor = 0
+
+  async function worker() {
+    while (cursor < queue.length) {
+      if (batchAborted.value) break
+      const current = queue[cursor++]
+      if (batchAborted.value) {
+        current.status = 'cancelled'
+        continue
+      }
+      await runSingleBatchItem(current)
+    }
+  }
+
+  try {
+    const workerCount = Math.min(BATCH_CONCURRENCY, queue.length)
+    await Promise.all(Array.from({ length: workerCount }, () => worker()))
+    if (batchAborted.value) {
+      for (const item of queue) {
+        if (item.status === 'pending') item.status = 'cancelled'
+      }
+      ElMessage.warning('已停止剩余接口的批量生成，已完成的结果已保留')
+    } else {
+      ElMessage.success(
+        `批量生成完成：成功 ${batchSuccessCount.value} 个接口，失败 ${batchFailedCount.value} 个接口`
+      )
+    }
+  } finally {
+    batchRunning.value = false
+  }
+}
+
+function stopBatchAiGenerate() {
+  batchAborted.value = true
+}
+
+async function retrySingleBatchItem(item) {
+  if (batchRunning.value) return
+  batchRunning.value = true
+  try {
+    await runSingleBatchItem(item)
+  } finally {
+    batchRunning.value = false
+  }
+}
+
+function toggleGroupCases(item, checked) {
+  for (const c of item.cases) {
+    c._selected = Boolean(checked)
+  }
+}
+
+async function saveSelectedBatchCases() {
+  if (!totalBatchSelectedCases.value.length) return
+  batchSaving.value = true
+  try {
+    const payload = totalBatchSelectedCases.value.map(({ _selected, ...rest }) => rest)
+    await casesApi.batchCreate(payload)
+    ElMessage.success(`已批量保存 ${payload.length} 条用例`)
+    batchAiDrawerVisible.value = false
+    if (endpointTableRef.value) endpointTableRef.value.clearSelection()
+    selectedEndpoints.value = []
+    router.push('/cases')
+  } finally {
+    batchSaving.value = false
+  }
+}
 </script>
 
 <style scoped>
@@ -1314,6 +1531,47 @@ async function saveSelectedAiCases() {
 .drawer-footer {
   display: flex;
   justify-content: flex-end;
+  align-items: center;
   gap: 10px;
+}
+
+.batch-progress-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding-top: 4px;
+}
+
+.batch-collapse {
+  border-radius: 6px;
+}
+
+.batch-item-header {
+  width: 100%;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding-right: 10px;
+  gap: 10px;
+}
+
+.batch-item-left,
+.batch-item-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.batch-ep-name {
+  font-size: 13px;
+  color: #4b5563;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.batch-item-body {
+  padding: 6px 2px;
 }
 </style>
