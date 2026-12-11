@@ -2,6 +2,7 @@ import json
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 
 from app.services import ai_service
@@ -11,6 +12,7 @@ from app.services.ai_service import (
     AIServiceError,
     diagnose_failed_log,
     generate_test_cases,
+    probe_endpoint_sample,
 )
 
 
@@ -219,3 +221,62 @@ def test_diagnose_failed_log_empty_response_raises_error() -> None:
             client=fake_client,
             model="fake-model",
         )
+
+
+def test_probe_endpoint_sample_and_prompt_injection() -> None:
+    """验证自动探针能采集真实响应与 Cookie 名（不泄露原值），并注入 AI Prompt。"""
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            status_code=200,
+            headers={"Set-Cookie": "SESSION_ID=secret_session_value; Path=/; Secure; HttpOnly"},
+            json={"id": "530b", "email": "1@1.com", "role": "USER"},
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as mock_http:
+        sample = probe_endpoint_sample(
+            base_url="http://192.168.88.225:8080",
+            endpoint_info={
+                "method": "POST",
+                "path": "/api/auth/login",
+                "body_schema": {"email": "1@1.com", "password": "123"},
+            },
+            client=mock_http,
+        )
+
+    assert sample["ok"] is True
+    assert sample["status_code"] == 200
+    assert sample["set_cookie_names"] == ["SESSION_ID"]
+    # 确保敏感 Cookie 值没有被塞进探针摘要里发给外部大模型
+    assert "secret_session_value" not in json.dumps(sample)
+
+    fake_llm = _FakeOpenAIClient([json.dumps(_valid_ai_payload(), ensure_ascii=False)])
+    generate_test_cases(
+        endpoint_info={"name": "用户登录", "method": "POST", "path": "/api/auth/login"},
+        project_convention="所有接口直接平铺返回 JSON，无 code/data 包裹",
+        live_probe_sample=sample,
+        client=fake_llm,
+        model="fake-model",
+    )
+
+    sent_user_prompt = fake_llm.completions.recorded_messages[0][1]["content"]
+    assert "project_convention" in sent_user_prompt
+    assert "live_probe_sample" in sent_user_prompt
+    assert "SESSION_ID" in sent_user_prompt
+
+
+def test_probe_endpoint_sample_network_error_degrades_gracefully() -> None:
+    """探针网络不通时返回 ok=False 摘要而不抛异常，确保 AI 生成可降级继续。"""
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectTimeout("timeout")
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as mock_http:
+        sample = probe_endpoint_sample(
+            base_url="http://10.0.0.1:8080",
+            endpoint_info={"method": "GET", "path": "/api/ping"},
+            client=mock_http,
+        )
+
+    assert sample["ok"] is False
+    assert "ConnectTimeout" in sample["error"]

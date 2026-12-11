@@ -172,6 +172,8 @@ class CaseExecutor:
         response_data = {
             "status_code": response.status_code,
             "headers": dict(response.headers),
+            "set_cookie_headers": response.headers.get_list("set-cookie"),
+            "cookies": dict(response.cookies),
             "body": parsed_body,
             "response_time_ms": elapsed_ms,
         }

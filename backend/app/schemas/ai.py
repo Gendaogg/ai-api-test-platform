@@ -52,6 +52,31 @@ class AIGeneratedCaseList(BaseModel):
         return self
 
 
+class EndpointProbeRequest(BaseModel):
+    env_id: int = Field(..., description="试跑使用的环境 ID")
+    headers: dict[str, Any] | None = Field(
+        default=None, description="可选覆盖试跑请求头（支持 {{var}} 占位符）"
+    )
+    params: dict[str, Any] | None = Field(
+        default=None, description="可选覆盖试跑 Query 参数"
+    )
+    body: dict[str, Any] | None = Field(
+        default=None, description="可选覆盖试跑 JSON Body"
+    )
+
+
+class EndpointProbeResponse(BaseModel):
+    ok: bool
+    request_url: str
+    status_code: int | None = None
+    response_time_ms: int = 0
+    content_type: str = ""
+    body_is_json: bool = False
+    response_body_sample: Any = None
+    set_cookie_names: list[str] = Field(default_factory=list)
+    error: str | None = None
+
+
 class AIGenerateCasesRequest(BaseModel):
     count: int = Field(
         default=6,
@@ -69,6 +94,18 @@ class AIGenerateCasesRequest(BaseModel):
         max_length=100,
         description="可选指定本次使用的模型 ID（不传则使用 .env 中的 LLM_MODEL）",
     )
+    probe_env_id: int | None = Field(
+        default=None,
+        description="可选：指定环境 ID，在未传 probe_sample 时自动发 1 次试探请求",
+    )
+    probe_headers: dict[str, Any] = Field(
+        default_factory=dict,
+        description="可选：自动探针附加请求头",
+    )
+    probe_sample: dict[str, Any] | None = Field(
+        default=None,
+        description="可选：前端手动试跑已确认的真实响应样本（传入后不再重复发请求）",
+    )
 
 
 class AIGenerateCasesResponse(BaseModel):
@@ -78,6 +115,7 @@ class AIGenerateCasesResponse(BaseModel):
     project_id: int
     model: str
     attempts: int
+    probe_summary: dict[str, Any] | None = None
     cases: list[TestCaseCreate]
 
 

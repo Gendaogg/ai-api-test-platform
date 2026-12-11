@@ -56,11 +56,15 @@ class EndpointRead(BaseModel):
 class SwaggerImportRequest(BaseModel):
     spec: dict[str, Any] | None = Field(
         default=None,
-        description="直接粘贴的 OpenAPI 3.x / Swagger 2.0 JSON 对象",
+        description="直接传入的 OpenAPI / Swagger / Postman JSON 对象",
+    )
+    raw_content: str | None = Field(
+        default=None,
+        description="原始 YAML 或 JSON 文本（支持 OpenAPI 3.x、Swagger 2.0、Postman Collection）",
     )
     spec_url: str | None = Field(
         default=None,
-        description="远程 OpenAPI JSON 地址（如 http://127.0.0.1:8000/openapi.json）",
+        description="远程 OpenAPI JSON/YAML 地址（如 http://127.0.0.1:8000/openapi.json）",
     )
     path_prefix: str | None = Field(
         default=None,
@@ -70,15 +74,20 @@ class SwaggerImportRequest(BaseModel):
         default=False,
         description="遇到同 method + path 的已存在接口时，True=覆盖更新，False=跳过",
     )
+    convert_path_params: bool = Field(
+        default=True,
+        description="自动将路径中的单大括号 {id} 或 :id 转为引擎变量占位符 {{id}}",
+    )
 
     @model_validator(mode="after")
     def check_spec_or_url(self) -> "SwaggerImportRequest":
-        if self.spec is None and not self.spec_url:
-            raise ValueError("Must provide either 'spec' (JSON object) or 'spec_url'")
+        if self.spec is None and not (self.raw_content and self.raw_content.strip()) and not self.spec_url:
+            raise ValueError("Must provide one of 'spec', 'raw_content', or 'spec_url'")
         return self
 
 
 class SwaggerImportResponse(BaseModel):
+    detected_format: str = "openapi"
     created_count: int
     updated_count: int
     skipped_count: int

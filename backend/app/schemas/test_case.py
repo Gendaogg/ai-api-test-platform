@@ -7,8 +7,10 @@ CaseCategory = Literal["functional", "boundary", "security"]
 
 class ExtractorRule(BaseModel):
     var_name: str = Field(..., min_length=1, description="提取后写入上下文的变量名")
-    source: Literal["body", "header", "status_code"] = Field(..., description="提取来源")
-    expression: str = Field(default="", description="JSONPath 表达式或 Header 名称")
+    source: Literal["body", "header", "cookie", "status_code"] = Field(
+        ..., description="提取来源"
+    )
+    expression: str = Field(default="", description="JSONPath 表达式、Header 名或 Cookie 名")
 
 
 class AssertionRule(BaseModel):
@@ -38,6 +40,14 @@ class TestCaseCreate(BaseModel):
 
 class TestCaseBatchCreate(BaseModel):
     cases: list[TestCaseCreate] = Field(..., min_length=1, description="待批量入库的用例列表")
+
+
+class TestCaseBatchDelete(BaseModel):
+    case_ids: list[int] = Field(..., min_length=1, description="待批量删除的用例 ID 列表")
+
+
+class TestCaseBatchDeleteResponse(BaseModel):
+    deleted_count: int
 
 
 class TestCaseUpdate(BaseModel):

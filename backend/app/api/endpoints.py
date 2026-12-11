@@ -5,8 +5,15 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.models.endpoint import ApiEndpoint
+from app.models.environment import Environment
 from app.models.project import Project
-from app.schemas.ai import AIConfigRead, AIGenerateCasesRequest, AIGenerateCasesResponse
+from app.schemas.ai import (
+    AIConfigRead,
+    AIGenerateCasesRequest,
+    AIGenerateCasesResponse,
+    EndpointProbeRequest,
+    EndpointProbeResponse,
+)
 from app.schemas.endpoint import (
     EndpointCreate,
     EndpointRead,
@@ -20,8 +27,9 @@ from app.services.ai_service import (
     AIServiceError,
     generate_test_cases,
     get_safe_ai_config,
+    probe_endpoint_sample,
 )
-from app.services.swagger_parser import parse_openapi_spec
+from app.services.swagger_parser import load_spec_from_text, parse_api_document
 
 router = APIRouter(tags=["Endpoints"])
 
@@ -74,7 +82,7 @@ def create_endpoint(
 @router.post(
     "/api/projects/{project_id}/endpoints/import-swagger",
     response_model=SwaggerImportResponse,
-    summary="解析 OpenAPI 3.0 / Swagger 2.0 JSON 并批量导入接口",
+    summary="解析 OpenAPI 3.x / Swagger 2.0（JSON/YAML）或 Postman Collection 并批量导入接口",
 )
 def import_swagger_endpoints(
     project_id: int,
@@ -84,21 +92,30 @@ def import_swagger_endpoints(
     _ensure_project_exists(project_id, db)
 
     spec_data = payload.spec
-    if spec_data is None and payload.spec_url:
+    if spec_data is None and payload.raw_content:
+        try:
+            spec_data = load_spec_from_text(payload.raw_content)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
+    elif spec_data is None and payload.spec_url:
         try:
             resp = httpx.get(payload.spec_url, timeout=10.0)
             resp.raise_for_status()
-            spec_data = resp.json()
+            spec_data = load_spec_from_text(resp.text)
         except Exception as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Failed to fetch OpenAPI JSON from '{payload.spec_url}': {exc}",
+                detail=f"Failed to fetch or parse API document from '{payload.spec_url}': {exc}",
             ) from exc
 
     try:
-        parsed_endpoints = parse_openapi_spec(
+        parsed_endpoints, detected_format = parse_api_document(
             spec_data or {},
             path_prefix=payload.path_prefix,
+            convert_path_params=payload.convert_path_params,
         )
     except ValueError as exc:
         raise HTTPException(
@@ -153,6 +170,7 @@ def import_swagger_endpoints(
         db.refresh(ep)
 
     return SwaggerImportResponse(
+        detected_format=detected_format,
         created_count=created_count,
         updated_count=updated_count,
         skipped_count=skipped_count,
@@ -220,6 +238,48 @@ def read_ai_config() -> AIConfigRead:
 
 
 @router.post(
+    "/api/endpoints/{endpoint_id}/probe",
+    response_model=EndpointProbeResponse,
+    tags=["AI"],
+    summary="手动试跑单次接口并采样真实响应，供确认后喂给 AI 生成精准断言",
+)
+def probe_endpoint_for_ai(
+    endpoint_id: int,
+    payload: EndpointProbeRequest,
+    db: Session = Depends(get_db),
+) -> EndpointProbeResponse:
+    endpoint = db.get(ApiEndpoint, endpoint_id)
+    if not endpoint:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Endpoint not found")
+
+    env = db.get(Environment, payload.env_id)
+    if not env or env.project_id != endpoint.project_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Environment {payload.env_id} does not belong to project {endpoint.project_id}",
+        )
+
+    endpoint_info = {
+        "name": endpoint.name,
+        "method": endpoint.method,
+        "path": endpoint.path,
+        "headers_schema": endpoint.headers_schema,
+        "params_schema": endpoint.params_schema,
+        "body_schema": endpoint.body_schema,
+        "description": endpoint.description,
+    }
+    sample = probe_endpoint_sample(
+        base_url=env.base_url,
+        endpoint_info=endpoint_info,
+        env_vars=env.variables or {},
+        override_headers=payload.headers,
+        override_params=payload.params,
+        override_body=payload.body,
+    )
+    return EndpointProbeResponse(**sample)
+
+
+@router.post(
     "/api/endpoints/{endpoint_id}/ai-generate-cases",
     response_model=AIGenerateCasesResponse,
     summary="AI 智能生成结构化预览用例（不直接落库，供人工勾选后批量保存）",
@@ -244,11 +304,33 @@ def ai_generate_cases_for_endpoint(
         "description": endpoint.description,
     }
 
+    # 自动注入项目级描述作为全项目共享响应/鉴权规范（写一次管全部接口）
+    project = db.get(Project, endpoint.project_id)
+    project_convention = (project.description or "").strip() if project else None
+
+    # 优先复用前端手动试跑已确认的响应样本，避免重复发请求；否则按 probe_env_id 自动试探
+    probe_summary = req.probe_sample
+    if probe_summary is None and req.probe_env_id is not None:
+        env = db.get(Environment, req.probe_env_id)
+        if not env or env.project_id != endpoint.project_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Environment {req.probe_env_id} does not belong to project {endpoint.project_id}",
+            )
+        probe_summary = probe_endpoint_sample(
+            base_url=env.base_url,
+            endpoint_info=endpoint_info,
+            env_vars=env.variables or {},
+            extra_headers=req.probe_headers or None,
+        )
+
     try:
         validated_list, attempts, model_name = generate_test_cases(
             endpoint_info=endpoint_info,
             count=req.count,
             extra_requirement=req.extra_requirement,
+            project_convention=project_convention or None,
+            live_probe_sample=probe_summary,
             model=req.model.strip() if req.model else None,
         )
     except AIConfigError as exc:
@@ -279,5 +361,6 @@ def ai_generate_cases_for_endpoint(
         project_id=endpoint.project_id,
         model=model_name,
         attempts=attempts,
+        probe_summary=probe_summary,
         cases=preview_cases,
     )

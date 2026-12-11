@@ -1,18 +1,24 @@
 import json
 import logging
 import re
+import time
 from typing import Any
 
+import httpx
 from openai import OpenAI, OpenAIError
 from pydantic import ValidationError
 
 from app.core.config import settings
+from app.engine.context import RuntimeContext
+from app.engine.executor import METHODS_WITHOUT_EMPTY_BODY, _build_url
+from app.engine.extractor import parse_cookies_from_headers
 from app.schemas.ai import AIGeneratedCaseList
 
 logger = logging.getLogger(__name__)
 
 PLACEHOLDER_API_KEYS = {"", "your_api_key_here", "changeme"}
 MAX_DIAGNOSIS_BODY_CHARS = 3000
+MAX_PROBE_BODY_CHARS = 1500
 
 FAILURE_DIAGNOSIS_SYSTEM_PROMPT = """你是一名资深的测试开发工程师（SDET）与后端故障排查专家。
 请根据提供的接口自动化测试失败现场（接口定义、实际请求快照、响应状态/响应体、断言失败明细、异常信息），输出一份简洁、专业、可直接落地的中文 Markdown 诊断报告。
@@ -35,20 +41,28 @@ CASE_GENERATION_SYSTEM_PROMPT = """你是一名资深测试开发工程师（SDE
 生成的用例总数按用户要求为 5~8 条，且必须同时覆盖以下 3 类场景（每类至少 1 条）：
 1. "functional"：标准正向业务流（如正常登录、正常查询、带完整合法参数）；
 2. "boundary"：边界与异常场景（必填字段缺失、空字符串、非法数据类型、超长参数或不存在的资源 ID）；
-3. "security"：安全与合规场景（未携带鉴权 Header、伪造/错误 Token、篡改资源 ID 测试越权 IDOR、特殊字符或 SQL 注入试探载荷）。
+3. "security"：安全与合规场景（未携带鉴权凭证、伪造/错误凭证、篡改资源 ID 测试越权 IDOR、特殊字符或 SQL 注入试探载荷）。
+
+【防幻觉红线（极其重要）】
+1. 下面给出的字段格式仅用于说明 JSON 语法，**严禁照抄示例中的业务字段名（例如 $.code、$.data.access_token、4001 等）**！
+2. 如果用户输入中提供了「实时探针采样响应（live_probe_sample）」或「项目级响应规范（project_convention）」或接口 description 中明确写了返回字段，请**严格按实际提供的真实字段结构、状态码和 Cookie/Header** 来设计断言与提取规则。
+   - **状态码精确匹配**：若 `live_probe_sample.status_code` 是 2xx（如 200、201、204），正向用例必须严格断言该真实状态码（如 201 就断言 `eq 201`，204 就断言 `eq 204` 且不要对空响应体写 jsonpath 断言）；若探针状态码为 401/403（未鉴权样本），切勿将 401 当成正向预期。
+   - 例如：若真实响应直接平铺返回 {"id": "...", "email": "..."}，则断言 $.id exists，绝不要凭空捏造 $.code 或 $.data；
+   - 例如：若探针检测到下发了 Cookie（如 SESSION_ID），则使用 {"var_name": "session_id", "source": "cookie", "expression": "SESSION_ID"} 提取。
+3. 如果接口信息、项目规范和探针中**均未提供响应体结构**，请遵循保守断言原则：只断言确定的 status_code（异常场景可用 neq 200 或合理的 4xx）与 response_time，**禁止凭空臆造不存在的 jsonpath 字段或业务错误码**！
 
 【字段 Schema 严格规范】
 每条用例对象必须包含：
 - "name": 字符串，简洁清晰的中文用例名称（1~150字）
 - "category": 仅允许 "functional" | "boundary" | "security"
 - "order_index": 非负整数，正向基础用例排在前面（如 10, 20, 30...）
-- "request_headers": JSON 对象（字典），可用 "{{token}}" 占位符，无则 {}
+- "request_headers": JSON 对象（字典），可用 "{{token}}" 或 "SESSION_ID={{session_id}}" 等占位符，无则 {}
 - "request_params": JSON 对象（字典），Query 参数，无则 {}
-- "request_body": JSON 对象（字典），JSON 请求体，GET 请求请填 {}
-- "extractors": 数组，元素格式为 {"var_name": "token", "source": "body|header|status_code", "expression": "$.data.access_token"}，无则 []
+- "request_body": JSON 对象（字典），JSON 请求体，GET/DELETE 请求请填 {}
+- "extractors": 数组，元素格式为 {"var_name": "<变量名>", "source": "body|header|cookie|status_code", "expression": "<JSONPath/Header名/Cookie名>"}，无则 []
 - "assertions": 非空数组（至少 1 条），元素格式为：
   - {"type": "status_code", "operator": "eq|neq|lt|gt", "expected": 200}
-  - {"type": "jsonpath", "expression": "$.code", "operator": "eq|neq|contains|exists|lt|gt", "expected": 0}
+  - {"type": "jsonpath", "expression": "<真实存在的JSONPath>", "operator": "eq|neq|contains|exists|lt|gt", "expected": "<期望值>"}
   - {"type": "response_time", "operator": "lt|gt", "expected": 1000}
 
 严禁使用上述枚举值之外的 category / source / type / operator！"""
@@ -117,18 +131,127 @@ def _build_openai_client() -> OpenAI:
     )
 
 
+def probe_endpoint_sample(
+    base_url: str,
+    endpoint_info: dict[str, Any],
+    env_vars: dict[str, Any] | None = None,
+    extra_headers: dict[str, Any] | None = None,
+    override_headers: dict[str, Any] | None = None,
+    override_params: dict[str, Any] | None = None,
+    override_body: Any = None,
+    timeout: float = 8.0,
+    client: httpx.Client | None = None,
+) -> dict[str, Any]:
+    """向测试环境发送 1 次试探请求，采样真实响应状态码、Cookie 名称与响应体结构。
+
+    网络失败时不抛异常，返回包含 error 的摘要，交由调用方优雅降级为普通生成。
+    """
+    ctx = RuntimeContext(env_vars or {})
+    method = str(endpoint_info.get("method", "GET")).upper()
+    rendered_path = str(ctx.render(endpoint_info.get("path", "")))
+    url = _build_url(base_url, rendered_path)
+
+    if override_headers is not None:
+        merged_headers = dict(override_headers)
+    else:
+        merged_headers = dict(endpoint_info.get("headers_schema") or {})
+        if extra_headers:
+            merged_headers.update(extra_headers)
+
+    rendered_headers = ctx.render(merged_headers)
+    raw_params = override_params if override_params is not None else (endpoint_info.get("params_schema") or {})
+    rendered_params = ctx.render(raw_params)
+    raw_body = override_body if override_body is not None else endpoint_info.get("body_schema")
+    rendered_body = ctx.render(raw_body)
+
+    send_json: Any = rendered_body
+    if rendered_body is None or (method in METHODS_WITHOUT_EMPTY_BODY and rendered_body == {}):
+        send_json = None
+
+    start = time.perf_counter()
+    try:
+        if client is not None:
+            response = client.request(
+                method=method,
+                url=url,
+                headers=rendered_headers or None,
+                params=rendered_params or None,
+                json=send_json,
+            )
+        else:
+            with httpx.Client(timeout=timeout) as own_client:
+                response = own_client.request(
+                    method=method,
+                    url=url,
+                    headers=rendered_headers or None,
+                    params=rendered_params or None,
+                    json=send_json,
+                )
+    except Exception as exc:
+        logger.warning("Live probe request failed for %s %s: %s", method, url, exc)
+        return {
+            "ok": False,
+            "request_url": url,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+
+    elapsed_ms = int((time.perf_counter() - start) * 1000)
+    set_cookie_headers = response.headers.get_list("set-cookie")
+    cookies_map = parse_cookies_from_headers(dict(response.headers), set_cookie_headers)
+    for ck, cv in response.cookies.items():
+        cookies_map[str(ck)] = str(cv)
+
+    raw_text = response.text or ""
+    body_is_json = False
+    body_sample: Any = None
+    try:
+        parsed = response.json()
+        body_is_json = True
+        serialized = json.dumps(parsed, ensure_ascii=False)
+        if len(serialized) <= MAX_PROBE_BODY_CHARS:
+            body_sample = parsed
+        else:
+            body_sample = serialized[:MAX_PROBE_BODY_CHARS] + "... [truncated]"
+    except ValueError:
+        body_sample = (
+            raw_text[:MAX_PROBE_BODY_CHARS] + "... [truncated]"
+            if len(raw_text) > MAX_PROBE_BODY_CHARS
+            else raw_text
+        )
+
+    # 只把 Cookie 名称传给大模型（不暴露真实敏感 Session 值），同时标注是否带 Secure
+    return {
+        "ok": True,
+        "request_url": url,
+        "status_code": response.status_code,
+        "response_time_ms": elapsed_ms,
+        "content_type": response.headers.get("content-type", ""),
+        "body_is_json": body_is_json,
+        "response_body_sample": body_sample,
+        "set_cookie_names": sorted(cookies_map.keys()),
+    }
+
+
 def _build_endpoint_user_prompt(
     endpoint_info: dict[str, Any],
     count: int,
     extra_requirement: str | None = None,
+    project_convention: str | None = None,
+    live_probe_sample: dict[str, Any] | None = None,
 ) -> str:
+    payload: dict[str, Any] = {"endpoint": endpoint_info}
+    if project_convention:
+        payload["project_convention"] = project_convention
+    if live_probe_sample and live_probe_sample.get("ok"):
+        payload["live_probe_sample"] = live_probe_sample
+
     parts = [
         f"请为以下接口设计 {count} 条自动化测试用例（必须同时包含 functional、boundary、security 三类）：",
-        json.dumps(endpoint_info, ensure_ascii=False, indent=2),
+        json.dumps(payload, ensure_ascii=False, indent=2),
     ]
     if extra_requirement:
         parts.append(f"额外测试要求：{extra_requirement}")
-    parts.append("请直接输出符合 Schema 要求的纯 JSON 对象。")
+    parts.append("请严格遵守防幻觉红线，仅输出符合 Schema 要求的纯 JSON 对象。")
     return "\n\n".join(parts)
 
 
@@ -136,23 +259,13 @@ def generate_test_cases(
     endpoint_info: dict[str, Any],
     count: int = 6,
     extra_requirement: str | None = None,
+    project_convention: str | None = None,
+    live_probe_sample: dict[str, Any] | None = None,
     max_retries: int = 2,
     client: Any | None = None,
     model: str | None = None,
 ) -> tuple[AIGeneratedCaseList, int, str]:
-    """调用大模型生成结构化测试用例（JSON 模式 + Pydantic 强校验 + 错因回传重试）。
-
-    Args:
-        endpoint_info: 接口定义字典（name, method, path, headers_schema, params_schema, body_schema, description）。
-        count: 期望生成的用例条数（5~8）。
-        extra_requirement: 可选补充提示。
-        max_retries: 校验失败后的最大重试次数（默认 2，即最多尝试 3 次）。
-        client: 可选注入的 OpenAI 兼容客户端（供单元测试 Mock 使用）。
-        model: 可选指定模型名，默认读取 settings.llm_model。
-
-    Returns:
-        (validated_case_list, attempts_used, model_name)
-    """
+    """调用大模型生成结构化测试用例（JSON 模式 + Pydantic 强校验 + 错因回传重试）。"""
     active_client = client if client is not None else _build_openai_client()
     model_name = model or settings.llm_model
 
@@ -164,6 +277,8 @@ def generate_test_cases(
                 endpoint_info=endpoint_info,
                 count=count,
                 extra_requirement=extra_requirement,
+                project_convention=project_convention,
+                live_probe_sample=live_probe_sample,
             ),
         },
     ]
@@ -204,7 +319,6 @@ def generate_test_cases(
             )
 
             if attempt < total_attempts:
-                # 把模型刚才的错误输出和精确校验报错回传给模型，引导其定点修复
                 messages.append({"role": "assistant", "content": raw_content})
                 messages.append(
                     {

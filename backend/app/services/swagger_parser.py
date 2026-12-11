@@ -1,13 +1,20 @@
 from dataclasses import dataclass, field
+import json
+import re
 from typing import Any
+from urllib.parse import urlparse
+
+import yaml
 
 SUPPORTED_HTTP_METHODS = {"get", "post", "put", "delete", "patch", "head", "options"}
 MAX_REF_DEPTH = 10
+SINGLE_BRACE_PARAM_RE = re.compile(r"(?<!\{)\{([a-zA-Z0-9_]+)\}(?!\})")
+COLON_PATH_PARAM_RE = re.compile(r"/:([a-zA-Z0-9_]+)(?=/|$)")
 
 
 @dataclass
 class ParsedEndpoint:
-    """从 OpenAPI / Swagger 文档解析出的标准化接口定义。"""
+    """从 OpenAPI / Swagger / Postman 文档解析出的标准化接口定义。"""
 
     name: str
     method: str
@@ -16,6 +23,32 @@ class ParsedEndpoint:
     params_schema: dict[str, Any] = field(default_factory=dict)
     body_schema: dict[str, Any] = field(default_factory=dict)
     description: str | None = None
+
+
+def load_spec_from_text(raw_text: str) -> dict[str, Any]:
+    """将 JSON 或 YAML 文本安全解析为字典（严禁使用非安全的 yaml.load）。"""
+    text = (raw_text or "").strip()
+    if not text:
+        raise ValueError("Document content is empty")
+
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        try:
+            parsed = yaml.safe_load(text)
+        except yaml.YAMLError as exc:
+            raise ValueError(f"Invalid JSON/YAML document: {exc}") from exc
+
+    if not isinstance(parsed, dict):
+        raise ValueError("Document root must be a JSON/YAML object")
+    return parsed
+
+
+def _convert_path_params_to_double_braces(path: str) -> str:
+    """将 OpenAPI 的 {id} 或 Postman 的 :id 路径参数转为引擎变量占位符 {{id}}。"""
+    converted = SINGLE_BRACE_PARAM_RE.sub(r"{{\1}}", path)
+    converted = COLON_PATH_PARAM_RE.sub(r"/{{\1}}", converted)
+    return converted
 
 
 def _resolve_ref(ref: str, spec: dict[str, Any]) -> dict[str, Any] | None:
@@ -127,7 +160,6 @@ def _uses_bearer_security(operation: dict[str, Any], spec: dict[str, Any]) -> bo
     if not isinstance(security_reqs, list):
         return False
 
-    # OpenAPI 3.x: components.securitySchemes; Swagger 2.0: securityDefinitions
     schemes = (
         (spec.get("components") or {}).get("securitySchemes")
         or spec.get("securityDefinitions")
@@ -152,7 +184,7 @@ def _uses_bearer_security(operation: dict[str, Any], spec: dict[str, Any]) -> bo
 
 
 def _extract_openapi3_body(operation: dict[str, Any], spec: dict[str, Any]) -> dict[str, Any]:
-    """解析 OpenAPI 3.x 的 requestBody 示例。"""
+    """解析 OpenAPI 3.x 的 requestBody 示例（支持 example / examples / schema）。"""
     request_body = operation.get("requestBody")
     if not isinstance(request_body, dict):
         return {}
@@ -164,13 +196,17 @@ def _extract_openapi3_body(operation: dict[str, Any], spec: dict[str, Any]) -> d
     if not isinstance(content, dict) or not content:
         return {}
 
-    # 优先读取 application/json，其次降级为第一个媒体类型
     media = content.get("application/json") or next(iter(content.values()))
     if not isinstance(media, dict):
         return {}
 
     if "example" in media and isinstance(media["example"], dict):
         return media["example"]
+
+    if isinstance(media.get("examples"), dict) and media["examples"]:
+        first_example = next(iter(media["examples"].values()))
+        if isinstance(first_example, dict) and isinstance(first_example.get("value"), dict):
+            return first_example["value"]
 
     schema = media.get("schema")
     if not schema:
@@ -183,25 +219,22 @@ def _extract_openapi3_body(operation: dict[str, Any], spec: dict[str, Any]) -> d
 def parse_openapi_spec(
     spec: dict[str, Any],
     path_prefix: str | None = None,
+    convert_path_params: bool = False,
 ) -> list[ParsedEndpoint]:
-    """解析 OpenAPI 3.x 或 Swagger 2.0 JSON 文档，返回标准化接口列表。
-
-    Args:
-        spec: 已反序列化的 OpenAPI/Swagger JSON 字典。
-        path_prefix: 可选路径前缀过滤（如 '/api/mock-target'），不传则解析全部接口。
-    """
+    """解析 OpenAPI 3.x 或 Swagger 2.0 字典，返回标准化接口列表。"""
     if not isinstance(spec, dict) or not isinstance(spec.get("paths"), dict):
         raise ValueError("Invalid OpenAPI/Swagger document: missing 'paths' object")
 
     parsed_list: list[ParsedEndpoint] = []
     paths: dict[str, Any] = spec["paths"]
 
-    for path, path_item in paths.items():
+    for raw_path, path_item in paths.items():
         if not isinstance(path_item, dict):
             continue
-        if path_prefix and not path.startswith(path_prefix):
+        if path_prefix and not raw_path.startswith(path_prefix):
             continue
 
+        path = _convert_path_params_to_double_braces(raw_path) if convert_path_params else raw_path
         path_level_params = path_item.get("parameters") or []
 
         for raw_method, operation in path_item.items():
@@ -218,7 +251,6 @@ def parse_openapi_spec(
             params_schema: dict[str, Any] = {}
             body_schema: dict[str, Any] = {}
 
-            # 合并 path 级与 operation 级参数
             all_params = list(path_level_params) + list(operation.get("parameters") or [])
             for raw_param in all_params:
                 if not isinstance(raw_param, dict):
@@ -243,15 +275,12 @@ def parse_openapi_spec(
                     schema = param.get("schema") or param
                     params_schema[str(param_name)] = _build_example_from_schema(schema, spec)
                 elif param_in == "body":
-                    # 兼容 Swagger 2.0 的 body 参数写法
                     example = _build_example_from_schema(param.get("schema") or {}, spec)
                     body_schema = example if isinstance(example, dict) else {"value": example}
 
-            # OpenAPI 3.x 的 requestBody
             if not body_schema:
                 body_schema = _extract_openapi3_body(operation, spec)
 
-            # 若声明了 HTTP Bearer 鉴权，自动补上 Authorization 占位符提示
             if _uses_bearer_security(operation, spec) and "Authorization" not in headers_schema:
                 headers_schema["Authorization"] = "Bearer {{token}}"
 
@@ -268,3 +297,154 @@ def parse_openapi_spec(
             )
 
     return parsed_list
+
+
+def _extract_postman_path_and_query(url_obj: Any) -> tuple[str, dict[str, Any]]:
+    """从 Postman request.url（字符串或结构化对象）中提取路径与 Query 参数。"""
+    params: dict[str, Any] = {}
+    if isinstance(url_obj, str):
+        parsed = urlparse(url_obj)
+        path = parsed.path or url_obj
+        if not path.startswith("/"):
+            path = "/" + path.lstrip("/")
+        return path, params
+
+    if not isinstance(url_obj, dict):
+        return "/", params
+
+    for q in url_obj.get("query") or []:
+        if isinstance(q, dict) and q.get("key") and not q.get("disabled"):
+            params[str(q["key"])] = q.get("value", "")
+
+    path_parts = url_obj.get("path")
+    if isinstance(path_parts, list) and path_parts:
+        path = "/" + "/".join(str(p).strip("/") for p in path_parts if str(p) != "")
+        return path, params
+
+    raw_url = str(url_obj.get("raw", "")).strip()
+    if raw_url:
+        # 去掉 {{base_url}} 等前缀再解析路径
+        cleaned = re.sub(r"^\{\{[^}]+\}\}", "", raw_url)
+        parsed = urlparse(cleaned)
+        path = parsed.path or "/"
+        if not path.startswith("/"):
+            path = "/" + path
+        return path, params
+
+    return "/", params
+
+
+def parse_postman_collection(
+    collection: dict[str, Any],
+    path_prefix: str | None = None,
+    convert_path_params: bool = False,
+) -> list[ParsedEndpoint]:
+    """递归解析 Postman Collection v2.0 / v2.1 JSON（支持多层文件夹嵌套）。"""
+    items = collection.get("item")
+    if not isinstance(items, list):
+        raise ValueError("Invalid Postman Collection: missing 'item' list")
+
+    collection_auth = collection.get("auth") if isinstance(collection.get("auth"), dict) else None
+    parsed_list: list[ParsedEndpoint] = []
+
+    def _walk(nodes: list[Any], folder_prefix: str = "") -> None:
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+
+            # 若包含子 item，则是 Postman 文件夹，递归展开
+            if isinstance(node.get("item"), list):
+                folder_name = str(node.get("name", "")).strip()
+                next_prefix = f"{folder_prefix}/{folder_name}".strip("/") if folder_name else folder_prefix
+                _walk(node["item"], next_prefix)
+                continue
+
+            req = node.get("request")
+            if not isinstance(req, dict):
+                continue
+
+            method = str(req.get("method", "GET")).strip().upper()
+            if method.lower() not in SUPPORTED_HTTP_METHODS:
+                continue
+
+            raw_path, params_schema = _extract_postman_path_and_query(req.get("url"))
+            if path_prefix and not raw_path.startswith(path_prefix):
+                continue
+            path = _convert_path_params_to_double_braces(raw_path) if convert_path_params else raw_path
+
+            headers_schema: dict[str, Any] = {}
+            for h in req.get("header") or []:
+                if isinstance(h, dict) and h.get("key") and not h.get("disabled"):
+                    headers_schema[str(h["key"])] = h.get("value", "")
+
+            auth = req.get("auth") if isinstance(req.get("auth"), dict) else collection_auth
+            if auth and str(auth.get("type", "")).lower() == "bearer":
+                if not any(k.lower() == "authorization" for k in headers_schema):
+                    headers_schema["Authorization"] = "Bearer {{token}}"
+
+            body_schema: dict[str, Any] = {}
+            body = req.get("body")
+            if isinstance(body, dict) and body.get("mode") == "raw":
+                raw_body = str(body.get("raw", "")).strip()
+                if raw_body:
+                    try:
+                        loaded = json.loads(raw_body)
+                        body_schema = loaded if isinstance(loaded, dict) else {"value": loaded}
+                    except json.JSONDecodeError:
+                        body_schema = {}
+
+            raw_name = str(node.get("name") or f"{method} {path}").strip()
+            full_name = f"[{folder_prefix}] {raw_name}" if folder_prefix else raw_name
+            desc = req.get("description")
+            if isinstance(desc, dict):
+                desc = desc.get("content")
+
+            parsed_list.append(
+                ParsedEndpoint(
+                    name=full_name[:150],
+                    method=method,
+                    path=path,
+                    headers_schema=headers_schema,
+                    params_schema=params_schema,
+                    body_schema=body_schema,
+                    description=str(desc) if desc is not None else None,
+                )
+            )
+
+    _walk(items)
+    return parsed_list
+
+
+def parse_api_document(
+    spec: dict[str, Any],
+    path_prefix: str | None = None,
+    convert_path_params: bool = False,
+) -> tuple[list[ParsedEndpoint], str]:
+    """自动识别 OpenAPI 3.x / Swagger 2.0 / Postman Collection 并解析返回 (endpoints, format)。"""
+    if not isinstance(spec, dict):
+        raise ValueError("Invalid API document: root must be an object")
+
+    if isinstance(spec.get("paths"), dict):
+        fmt = "swagger" if str(spec.get("swagger", "")).startswith("2") else "openapi"
+        return (
+            parse_openapi_spec(
+                spec,
+                path_prefix=path_prefix,
+                convert_path_params=convert_path_params,
+            ),
+            fmt,
+        )
+
+    if isinstance(spec.get("item"), list):
+        return (
+            parse_postman_collection(
+                spec,
+                path_prefix=path_prefix,
+                convert_path_params=convert_path_params,
+            ),
+            "postman",
+        )
+
+    raise ValueError(
+        "Unsupported API document format: expected OpenAPI/Swagger ('paths') or Postman Collection ('item')"
+    )

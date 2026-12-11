@@ -21,6 +21,7 @@ export const endpointsApi = {
   remove: (endpointId) => request.delete(`/endpoints/${endpointId}`),
   importSwagger: (projectId, data) =>
     request.post(`/projects/${projectId}/endpoints/import-swagger`, data),
+  probe: (endpointId, data) => request.post(`/endpoints/${endpointId}/probe`, data),
   aiGenerateCases: (endpointId, data = { count: 6 }) =>
     request.post(`/endpoints/${endpointId}/ai-generate-cases`, data),
 }
@@ -29,6 +30,7 @@ export const casesApi = {
   list: (projectId, params = {}) => request.get(`/projects/${projectId}/cases`, { params }),
   create: (data) => request.post('/cases', data),
   batchCreate: (cases) => request.post('/cases/batch', { cases }),
+  batchDelete: (caseIds) => request.post('/cases/batch-delete', { case_ids: caseIds }),
   update: (caseId, data) => request.put(`/cases/${caseId}`, data),
   remove: (caseId) => request.delete(`/cases/${caseId}`),
 }

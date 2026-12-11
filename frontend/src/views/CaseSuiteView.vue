@@ -8,13 +8,28 @@
             placeholder="搜索用例名称或路径"
             clearable
             :prefix-icon="Search"
-            style="width: 220px"
+            style="width: 200px"
           />
+          <el-select
+            v-model="filterEndpointId"
+            placeholder="按关联接口筛选"
+            clearable
+            filterable
+            style="width: 240px"
+            @change="fetchCases"
+          >
+            <el-option
+              v-for="ep in endpoints"
+              :key="ep.id"
+              :label="`[${ep.method}] ${ep.path} (${ep.name})`"
+              :value="ep.id"
+            />
+          </el-select>
           <el-select
             v-model="filterCategory"
             placeholder="全部分类"
             clearable
-            style="width: 120px"
+            style="width: 115px"
             @change="fetchCases"
           >
             <el-option label="正向功能" value="functional" />
@@ -24,7 +39,7 @@
           <el-select
             v-model="selectedEnvId"
             placeholder="选择执行环境"
-            style="width: 200px"
+            style="width: 195px"
             :disabled="!envs.length"
           >
             <el-option
@@ -44,6 +59,22 @@
           >
             新增用例
           </el-button>
+          <el-popconfirm
+            :title="`确认批量删除已勾选的 ${selectedCaseIds.length} 条用例？`"
+            @confirm="batchDeleteSelected"
+          >
+            <template #reference>
+              <el-button
+                type="danger"
+                plain
+                :icon="Delete"
+                :loading="batchDeleting"
+                :disabled="!selectedCaseIds.length"
+              >
+                批量删除 ({{ selectedCaseIds.length }})
+              </el-button>
+            </template>
+          </el-popconfirm>
           <el-button
             :icon="VideoPlay"
             :loading="running"
@@ -56,10 +87,10 @@
             type="primary"
             :icon="VideoPlay"
             :loading="running"
-            :disabled="!cases.length || !selectedEnvId"
+            :disabled="!filteredCases.length || !selectedEnvId"
             @click="runCases(true)"
           >
-            运行全部 ({{ cases.length }})
+            {{ hasActiveFilter ? `运行筛选 (${filteredCases.length})` : `运行全部 (${cases.length})` }}
           </el-button>
         </div>
       </div>
@@ -215,11 +246,12 @@
             <el-select v-model="ext.source" style="width: 135px">
               <el-option label="body (JSONPath)" value="body" />
               <el-option label="header" value="header" />
+              <el-option label="cookie" value="cookie" />
               <el-option label="status_code" value="status_code" />
             </el-select>
             <el-input
               v-model="ext.expression"
-              placeholder="如 $.data.access_token 或 X-Trace-Id"
+              placeholder="如 $.id / X-Trace-Id / SESSION_ID"
               :disabled="ext.source === 'status_code'"
             />
             <el-button type="danger" plain @click="caseForm.extractors.splice(idx, 1)">
@@ -285,7 +317,7 @@
 <script setup>
 import { computed, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { Plus, Search, VideoPlay } from '@element-plus/icons-vue'
+import { Delete, Plus, Search, VideoPlay } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import { casesApi, endpointsApi, envsApi, tasksApi } from '../api'
 import { projectState } from '../stores/projectState'
@@ -295,11 +327,13 @@ const router = useRouter()
 const loading = ref(false)
 const saving = ref(false)
 const running = ref(false)
+const batchDeleting = ref(false)
 
 const cases = ref([])
 const endpoints = ref([])
 const envs = ref([])
 const selectedEnvId = ref(null)
+const filterEndpointId = ref(null)
 const filterCategory = ref('')
 const keyword = ref('')
 const currentPage = ref(1)
@@ -328,6 +362,10 @@ const endpointMap = computed(() => {
   }
   return map
 })
+
+const hasActiveFilter = computed(
+  () => Boolean(filterEndpointId.value || filterCategory.value || keyword.value.trim())
+)
 
 const filteredCases = computed(() => {
   const kw = keyword.value.trim().toLowerCase()
@@ -385,6 +423,7 @@ async function fetchCases() {
   loading.value = true
   try {
     const params = {}
+    if (filterEndpointId.value) params.endpoint_id = filterEndpointId.value
     if (filterCategory.value) params.category = filterCategory.value
     cases.value = await casesApi.list(projectState.currentProjectId, params)
   } finally {
@@ -394,6 +433,7 @@ async function fetchCases() {
 
 async function fetchAllProjectData() {
   const pid = projectState.currentProjectId
+  filterEndpointId.value = null
   if (!pid) {
     cases.value = []
     endpoints.value = []
@@ -545,6 +585,18 @@ async function deleteCase(caseId) {
   await fetchCases()
 }
 
+async function batchDeleteSelected() {
+  if (!selectedCaseIds.value.length) return
+  batchDeleting.value = true
+  try {
+    const res = await casesApi.batchDelete(selectedCaseIds.value)
+    ElMessage.success(`已批量删除 ${res.deleted_count} 条用例`)
+    await fetchCases()
+  } finally {
+    batchDeleting.value = false
+  }
+}
+
 async function runCases(runAll) {
   if (!selectedEnvId.value) {
     ElMessage.warning('请先在「项目与环境」页面创建一个测试环境')
@@ -554,12 +606,19 @@ async function runCases(runAll) {
     ElMessage.warning('请先勾选要运行的测试用例，或点击「运行全部」')
     return
   }
+  let targetCaseIds = null
+  if (!runAll) {
+    targetCaseIds = selectedCaseIds.value
+  } else if (hasActiveFilter.value) {
+    targetCaseIds = filteredCases.value.map((c) => c.id)
+  }
+
   running.value = true
   try {
     const res = await tasksApi.run({
       project_id: projectState.currentProjectId,
       env_id: selectedEnvId.value,
-      case_ids: runAll ? null : selectedCaseIds.value,
+      case_ids: targetCaseIds,
     })
     ElMessage.success(`任务 #${res.task_id} 已提交执行`)
     router.push({ path: '/reports', query: { taskId: String(res.task_id) } })

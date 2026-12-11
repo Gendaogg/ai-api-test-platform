@@ -205,3 +205,55 @@ def test_post_empty_body_preserved_and_get_empty_body_omitted() -> None:
 
     assert seen_bodies[0] == b"{}"
     assert seen_bodies[1] == b""
+
+
+def test_chained_secure_cookie_extraction_over_plain_http() -> None:
+    """明文 HTTP 收到带 Secure 的 Set-Cookie 时，可通过 cookie 提取器传给下游接口。"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/api/auth/login":
+            return httpx.Response(
+                status_code=200,
+                headers={
+                    "Set-Cookie": "SESSION_ID=ABC123XYZ; Path=/; Secure; HttpOnly; SameSite=Lax"
+                },
+                json={"id": "u-100", "email": "1@1.com"},
+            )
+        if request.method == "GET" and request.url.path == "/api/user/me":
+            if request.headers.get("Cookie") == "SESSION_ID=ABC123XYZ":
+                return httpx.Response(status_code=200, json={"id": "u-100", "email": "1@1.com"})
+            return httpx.Response(status_code=401, text="Unauthorized")
+        return httpx.Response(status_code=404)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        executor = CaseExecutor(base_url="http://192.168.88.225:8080", client=client)
+        results = executor.run_suite(
+            [
+                CaseSpec(
+                    case_id=40,
+                    case_name="登录提取 Secure Cookie",
+                    method="POST",
+                    path="/api/auth/login",
+                    body={"email": "1@1.com", "password": "123"},
+                    extractors=[
+                        {"var_name": "session_id", "source": "cookie", "expression": "SESSION_ID"}
+                    ],
+                    assertions=[{"type": "status_code", "operator": "eq", "expected": 200}],
+                ),
+                CaseSpec(
+                    case_id=41,
+                    case_name="携带 Cookie 查用户信息",
+                    method="GET",
+                    path="/api/user/me",
+                    headers={"Cookie": "SESSION_ID={{session_id}}"},
+                    assertions=[
+                        {"type": "status_code", "operator": "eq", "expected": 200},
+                        {"type": "jsonpath", "expression": "$.id", "operator": "eq", "expected": "u-100"},
+                    ],
+                ),
+            ]
+        )
+
+    assert results[0].status == "passed"
+    assert results[0].extracted_vars == {"session_id": "ABC123XYZ"}
+    assert results[1].status == "passed"

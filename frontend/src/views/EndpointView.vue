@@ -21,7 +21,7 @@
             :disabled="!projectState.currentProjectId"
             @click="openSwaggerDialog"
           >
-            导入 Swagger
+            导入文档
           </el-button>
           <el-button
             type="primary"
@@ -141,8 +141,12 @@
       </template>
     </el-dialog>
 
-    <!-- 导入 Swagger / OpenAPI 弹窗 -->
-    <el-dialog v-model="swaggerDialogVisible" title="导入 Swagger / OpenAPI 文档" width="640px">
+    <!-- 多格式接口文档导入弹窗（OpenAPI / Swagger / Postman，支持 YAML & JSON） -->
+    <el-dialog
+      v-model="swaggerDialogVisible"
+      title="导入接口文档（OpenAPI / Swagger / Postman）"
+      width="660px"
+    >
       <div class="swagger-tip">
         <span>演示快捷入口：</span>
         <el-button type="primary" link @click="fillBuiltInMockSwagger">
@@ -151,32 +155,66 @@
       </div>
 
       <el-tabs v-model="swaggerTab">
+        <el-tab-pane label="上传文件 (.yaml / .json)" name="file">
+          <el-upload
+            drag
+            :auto-upload="false"
+            :show-file-list="false"
+            accept=".yaml,.yml,.json"
+            :on-change="handleDocFileChange"
+          >
+            <el-icon class="el-icon--upload" :size="36"><UploadFilled /></el-icon>
+            <div class="el-upload__text">
+              将接口文档拖到此处，或 <em>点击选择本地文件</em>
+            </div>
+            <template #tip>
+              <div class="el-upload__tip">
+                支持 OpenAPI 3.x / Swagger 2.0（.yaml / .yml / .json）以及 Postman Collection v2.1（.json）
+              </div>
+            </template>
+          </el-upload>
+          <div v-if="swaggerForm.fileName" class="uploaded-file-bar">
+            <el-tag type="success" effect="plain">已读取：{{ swaggerForm.fileName }}</el-tag>
+            <span class="muted">{{ swaggerForm.fileContent.length }} 字符</span>
+            <el-button type="info" link size="small" @click="clearUploadedFile">清除</el-button>
+          </div>
+        </el-tab-pane>
+
+        <el-tab-pane label="粘贴 YAML / JSON" name="text">
+          <el-input
+            v-model="swaggerForm.rawText"
+            type="textarea"
+            :rows="9"
+            placeholder="直接粘贴 OpenAPI YAML、OpenAPI JSON、Swagger 2.0 或 Postman Collection JSON 内容，系统自动识别格式"
+          />
+        </el-tab-pane>
+
         <el-tab-pane label="通过 URL 导入" name="url">
           <el-form label-width="110px">
-            <el-form-item label="OpenAPI URL" required>
+            <el-form-item label="文档 URL" required>
               <el-input
                 v-model="swaggerForm.spec_url"
-                placeholder="http://127.0.0.1:8000/openapi.json"
+                placeholder="支持 JSON 或 YAML，如 http://127.0.0.1:8000/openapi.json 或 /v3/api-docs.yaml"
               />
             </el-form-item>
           </el-form>
         </el-tab-pane>
-        <el-tab-pane label="粘贴 JSON 导入" name="json">
-          <el-input
-            v-model="swaggerForm.specText"
-            type="textarea"
-            :rows="8"
-            placeholder='粘贴完整的 OpenAPI 3.0 / Swagger 2.0 JSON 内容，如 {"openapi": "3.0.0", "paths": {...}}'
-          />
-        </el-tab-pane>
       </el-tabs>
 
-      <el-form label-width="110px" style="margin-top: 12px">
+      <el-form label-width="116px" style="margin-top: 14px">
         <el-form-item label="路径前缀过滤">
           <el-input
             v-model="swaggerForm.path_prefix"
             placeholder="可选，如 /api/mock-target（留空导入全部接口）"
           />
+        </el-form-item>
+        <el-form-item label="路径参数转换">
+          <el-switch
+            v-model="swaggerForm.convert_path_params"
+            active-text="开启"
+            inactive-text="保持原样"
+          />
+          <span class="switch-hint" v-pre>自动将 {id} 或 :id 转为引擎变量 {{id}}</span>
         </el-form-item>
         <el-form-item label="重复接口策略">
           <el-switch
@@ -242,10 +280,122 @@
             <span class="control-label">生成条数</span>
             <el-input-number v-model="aiForm.count" :min="5" :max="8" size="small" />
           </div>
+
+          <!-- 可选白盒试跑区：用户先手动试跑 1 次确认拿到正常响应，再喂给 AI -->
+          <div class="probe-box">
+            <div class="probe-header">
+              <div class="probe-header-left">
+                <span class="probe-title">步骤 1（推荐）：手动试跑一次采样真实响应</span>
+                <el-select
+                  v-model="aiForm.probeEnvId"
+                  placeholder="选择测试环境"
+                  size="small"
+                  style="width: 210px"
+                  :disabled="!projectEnvs.length"
+                >
+                  <el-option
+                    v-for="env in projectEnvs"
+                    :key="env.id"
+                    :label="`${env.name} (${env.base_url})`"
+                    :value="env.id"
+                  />
+                </el-select>
+                <el-button
+                  size="small"
+                  :icon="VideoPlay"
+                  :loading="probing"
+                  :disabled="!aiForm.probeEnvId"
+                  @click="runManualProbe"
+                >
+                  试跑一次
+                </el-button>
+                <el-button
+                  type="primary"
+                  link
+                  size="small"
+                  @click="showProbeParams = !showProbeParams"
+                >
+                  {{ showProbeParams ? '收起试跑参数' : '编辑试跑 Headers / Body' }}
+                </el-button>
+              </div>
+              <el-button
+                v-if="manualProbeResult"
+                type="info"
+                link
+                size="small"
+                @click="manualProbeResult = null"
+              >
+                清除样本
+              </el-button>
+            </div>
+
+            <div v-if="showProbeParams" class="probe-editor">
+              <el-row :gutter="10">
+                <el-col :span="12">
+                  <div class="probe-field-label">
+                    Headers JSON（支持 <span v-pre>{{session_id}}</span> 等环境变量）
+                  </div>
+                  <el-input
+                    v-model="probeParamsForm.headersText"
+                    type="textarea"
+                    :rows="3"
+                    placeholder='例如：{"Cookie": "SESSION_ID={{session_id}}"}'
+                  />
+                </el-col>
+                <el-col :span="12">
+                  <div class="probe-field-label">Body JSON（GET/DELETE 可留空 {}）</div>
+                  <el-input
+                    v-model="probeParamsForm.bodyText"
+                    type="textarea"
+                    :rows="3"
+                    placeholder="{}"
+                  />
+                </el-col>
+              </el-row>
+            </div>
+
+            <div v-if="manualProbeResult" class="probe-result">
+              <div class="probe-result-meta">
+                <template v-if="manualProbeResult.ok">
+                  <el-tag
+                    :type="manualProbeResult.status_code >= 200 && manualProbeResult.status_code < 300 ? 'success' : 'warning'"
+                    effect="light"
+                    size="small"
+                  >
+                    真实返回 HTTP {{ manualProbeResult.status_code }}
+                  </el-tag>
+                  <span class="muted">{{ manualProbeResult.response_time_ms }} ms</span>
+                  <el-tag
+                    v-if="manualProbeResult.set_cookie_names?.length"
+                    type="info"
+                    effect="plain"
+                    size="small"
+                  >
+                    Cookie: {{ manualProbeResult.set_cookie_names.join(', ') }}
+                  </el-tag>
+                  <span
+                    v-if="manualProbeResult.status_code === 401 || manualProbeResult.status_code === 403"
+                    class="probe-warn"
+                  >
+                    当前未通过鉴权！请点「编辑试跑 Headers / Body」补全 Cookie 或 Token 后重跑，再让 AI 生成
+                  </span>
+                  <span v-else class="probe-ok-tip">
+                    生成用例时将自动携带此真实响应样本（不会重复发请求）
+                  </span>
+                </template>
+                <template v-else>
+                  <el-tag type="danger" effect="light" size="small">试跑失败</el-tag>
+                  <span class="probe-warn">{{ manualProbeResult.error }}</span>
+                </template>
+              </div>
+              <pre v-if="manualProbeResult.ok" class="code-block probe-code">{{ formatProbeBody(manualProbeResult.response_body_sample) }}</pre>
+            </div>
+          </div>
+
           <div class="ai-extra-row">
             <el-input
               v-model="aiForm.extra_requirement"
-              placeholder="可选：补充测试上下文（例如账号 tester01 / 123456，订单号 1001）"
+              placeholder="步骤 2（可选）：补充测试上下文（例如业务说明、预期异常状态码等）"
             />
             <el-button
               type="primary"
@@ -253,7 +403,13 @@
               :loading="aiGenerating"
               @click="runAiGenerate"
             >
-              {{ aiPreviewCases.length ? '重新生成' : '生成预览用例' }}
+              {{
+                manualProbeResult?.ok
+                  ? '基于真实响应生成用例'
+                  : aiPreviewCases.length
+                    ? '重新生成'
+                    : '生成预览用例'
+              }}
             </el-button>
           </div>
         </div>
@@ -262,6 +418,25 @@
           <el-tag type="info" effect="plain" size="small">模型：{{ aiMeta.model }}</el-tag>
           <el-tag type="success" effect="plain" size="small">
             校验通过（尝试 {{ aiMeta.attempts }} 次）
+          </el-tag>
+          <el-tag
+            v-if="aiMeta.probe_summary?.ok"
+            type="primary"
+            effect="plain"
+            size="small"
+          >
+            已采样 HTTP {{ aiMeta.probe_summary.status_code }}
+            <template v-if="aiMeta.probe_summary.set_cookie_names?.length">
+              · Cookie: {{ aiMeta.probe_summary.set_cookie_names.join(', ') }}
+            </template>
+          </el-tag>
+          <el-tag
+            v-else-if="aiMeta.probe_summary && !aiMeta.probe_summary.ok"
+            type="warning"
+            effect="plain"
+            size="small"
+          >
+            采样失败（已降级普通生成）
           </el-tag>
           <span class="muted">
             已勾选 {{ selectedAiCases.length }} / {{ aiPreviewCases.length }} 条（勾选确认后才入库）
@@ -334,9 +509,9 @@
 <script setup>
 import { computed, nextTick, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { MagicStick, Plus, Search, Upload } from '@element-plus/icons-vue'
+import { MagicStick, Plus, Search, Upload, UploadFilled, VideoPlay } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
-import { aiApi, casesApi, endpointsApi } from '../api'
+import { aiApi, casesApi, endpointsApi, envsApi } from '../api'
 import { projectState } from '../stores/projectState'
 
 const router = useRouter()
@@ -363,21 +538,37 @@ const epForm = reactive({
 })
 
 const swaggerDialogVisible = ref(false)
-const swaggerTab = ref('url')
+const swaggerTab = ref('file')
 const importing = ref(false)
 const swaggerForm = reactive({
   spec_url: '',
-  specText: '',
+  rawText: '',
+  fileName: '',
+  fileContent: '',
   path_prefix: '',
   overwrite: true,
+  convert_path_params: true,
 })
 
 const aiDrawerVisible = ref(false)
 const aiTargetEndpoint = ref(null)
 const aiGenerating = ref(false)
 const aiSaving = ref(false)
+const probing = ref(false)
+const showProbeParams = ref(false)
+const manualProbeResult = ref(null)
 const aiConfig = ref(null)
-const aiForm = reactive({ count: 6, extra_requirement: '', model: '' })
+const projectEnvs = ref([])
+const probeParamsForm = reactive({
+  headersText: '{}',
+  bodyText: '{}',
+})
+const aiForm = reactive({
+  count: 6,
+  extra_requirement: '',
+  model: '',
+  probeEnvId: null,
+})
 const aiMeta = ref(null)
 const aiPreviewCases = ref([])
 const selectedAiCases = ref([])
@@ -511,7 +702,7 @@ async function deleteEndpoint(endpointId) {
 }
 
 function openSwaggerDialog() {
-  swaggerTab.value = 'url'
+  swaggerTab.value = 'file'
   swaggerDialogVisible.value = true
 }
 
@@ -520,33 +711,59 @@ function fillBuiltInMockSwagger() {
   swaggerForm.spec_url = 'http://127.0.0.1:8000/openapi.json'
   swaggerForm.path_prefix = '/api/mock-target'
   swaggerForm.overwrite = true
+  swaggerForm.convert_path_params = true
+}
+
+function handleDocFileChange(uploadFile) {
+  const rawFile = uploadFile.raw
+  if (!rawFile) return
+  const reader = new FileReader()
+  reader.onload = (event) => {
+    swaggerForm.fileName = rawFile.name
+    swaggerForm.fileContent = String(event.target?.result || '')
+  }
+  reader.onerror = () => {
+    ElMessage.error('读取文件失败，请重试')
+  }
+  reader.readAsText(rawFile, 'utf-8')
+}
+
+function clearUploadedFile() {
+  swaggerForm.fileName = ''
+  swaggerForm.fileContent = ''
 }
 
 async function submitSwaggerImport() {
   const payload = {
     path_prefix: swaggerForm.path_prefix.trim() || null,
     overwrite: swaggerForm.overwrite,
+    convert_path_params: swaggerForm.convert_path_params,
   }
   if (swaggerTab.value === 'url') {
     if (!swaggerForm.spec_url.trim()) {
-      ElMessage.warning('请输入 OpenAPI JSON 地址')
+      ElMessage.warning('请输入文档 URL 地址')
       return
     }
     payload.spec_url = swaggerForm.spec_url.trim()
-  } else {
-    try {
-      payload.spec = JSON.parse(swaggerForm.specText)
-    } catch {
-      ElMessage.warning('粘贴的内容不是合法的 JSON')
+  } else if (swaggerTab.value === 'file') {
+    if (!swaggerForm.fileContent.trim()) {
+      ElMessage.warning('请先选择或拖入 .yaml / .yml / .json 文件')
       return
     }
+    payload.raw_content = swaggerForm.fileContent
+  } else {
+    if (!swaggerForm.rawText.trim()) {
+      ElMessage.warning('请粘贴 YAML 或 JSON 接口文档内容')
+      return
+    }
+    payload.raw_content = swaggerForm.rawText
   }
 
   importing.value = true
   try {
     const res = await endpointsApi.importSwagger(projectState.currentProjectId, payload)
     ElMessage.success(
-      `导入完成：新增 ${res.created_count} 条，更新 ${res.updated_count} 条，跳过 ${res.skipped_count} 条`
+      `[${String(res.detected_format || 'openapi').toUpperCase()}] 导入完成：新增 ${res.created_count} 条，更新 ${res.updated_count} 条，跳过 ${res.skipped_count} 条`
     )
     swaggerDialogVisible.value = false
     await fetchEndpoints()
@@ -555,22 +772,64 @@ async function submitSwaggerImport() {
   }
 }
 
+function formatProbeBody(sample) {
+  if (sample === null || sample === undefined || sample === '') return '(空响应体，例如 204 No Content)'
+  if (typeof sample === 'string') return sample
+  return JSON.stringify(sample, null, 2)
+}
+
 async function openAiDrawer(endpoint) {
   aiTargetEndpoint.value = endpoint
   aiForm.count = 6
   aiForm.extra_requirement = ''
+  manualProbeResult.value = null
+  showProbeParams.value = false
+  probeParamsForm.headersText = JSON.stringify(endpoint.headers_schema || {}, null, 2)
+  probeParamsForm.bodyText = JSON.stringify(endpoint.body_schema || {}, null, 2)
   aiMeta.value = null
   aiPreviewCases.value = []
   selectedAiCases.value = []
   aiDrawerVisible.value = true
   try {
-    const cfg = await aiApi.getConfig()
+    const [cfg, envList] = await Promise.all([
+      aiApi.getConfig(),
+      projectState.currentProjectId ? envsApi.list(projectState.currentProjectId) : Promise.resolve([]),
+    ])
     aiConfig.value = cfg
+    projectEnvs.value = envList
     if (!aiForm.model) {
       aiForm.model = cfg.default_model
     }
+    if (!envList.some((e) => e.id === aiForm.probeEnvId)) {
+      aiForm.probeEnvId = envList.length > 0 ? envList[0].id : null
+    }
   } catch {
     // 忽略非关键配置拉取失败
+  }
+}
+
+async function runManualProbe() {
+  if (!aiTargetEndpoint.value || !aiForm.probeEnvId) return
+  const headers = parseJsonOrWarn(probeParamsForm.headersText, '试跑 Headers JSON')
+  const body = parseJsonOrWarn(probeParamsForm.bodyText, '试跑 Body JSON')
+  if (!headers || !body) return
+
+  probing.value = true
+  try {
+    const res = await endpointsApi.probe(aiTargetEndpoint.value.id, {
+      env_id: aiForm.probeEnvId,
+      headers,
+      body,
+    })
+    manualProbeResult.value = res
+    if (res.ok && (res.status_code === 401 || res.status_code === 403)) {
+      showProbeParams.value = true
+      ElMessage.warning(`试跑返回 HTTP ${res.status_code}，请补充鉴权 Headers 后再试跑`)
+    } else if (res.ok) {
+      ElMessage.success(`试跑完成：HTTP ${res.status_code}，现可点击生成精准用例`)
+    }
+  } finally {
+    probing.value = false
   }
 }
 
@@ -582,8 +841,13 @@ async function runAiGenerate() {
       count: aiForm.count,
       extra_requirement: aiForm.extra_requirement.trim() || null,
       model: aiForm.model.trim() || null,
+      probe_sample: manualProbeResult.value?.ok ? manualProbeResult.value : null,
     })
-    aiMeta.value = { model: res.model, attempts: res.attempts }
+    aiMeta.value = {
+      model: res.model,
+      attempts: res.attempts,
+      probe_summary: res.probe_summary,
+    }
     aiPreviewCases.value = res.cases || []
     await nextTick()
     if (aiTableRef.value) {
@@ -647,6 +911,19 @@ async function saveSelectedAiCases() {
   align-items: center;
 }
 
+.uploaded-file-bar {
+  margin-top: 10px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.switch-hint {
+  margin-left: 10px;
+  font-size: 12px;
+  color: #6b7280;
+}
+
 .ai-drawer-body {
   display: flex;
   flex-direction: column;
@@ -694,6 +971,76 @@ async function saveSelectedAiCases() {
 .ai-extra-row {
   display: flex;
   gap: 10px;
+}
+
+.probe-box {
+  background: #ffffff;
+  border: 1px solid #e5e7eb;
+  border-radius: 6px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.probe-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.probe-header-left {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.probe-title {
+  font-size: 13px;
+  font-weight: 500;
+  color: #374151;
+}
+
+.probe-editor {
+  padding-top: 4px;
+}
+
+.probe-field-label {
+  font-size: 12px;
+  color: #6b7280;
+  margin-bottom: 4px;
+}
+
+.probe-result {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed #e5e7eb;
+}
+
+.probe-result-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.probe-ok-tip {
+  font-size: 12px;
+  color: #16a34a;
+}
+
+.probe-code {
+  max-height: 150px;
+}
+
+.probe-warn {
+  font-size: 12px;
+  color: #d97706;
 }
 
 .ai-meta {

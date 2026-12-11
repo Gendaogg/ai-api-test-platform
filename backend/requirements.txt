@@ -8,3 +8,4 @@ pytest
 openai
 pymysql
 cryptography
+pyyaml

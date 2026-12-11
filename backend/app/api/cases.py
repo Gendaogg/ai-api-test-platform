@@ -8,6 +8,8 @@ from app.models.project import Project
 from app.models.test_case import TestCase
 from app.schemas.test_case import (
     TestCaseBatchCreate,
+    TestCaseBatchDelete,
+    TestCaseBatchDeleteResponse,
     TestCaseCreate,
     TestCaseRead,
     TestCaseUpdate,
@@ -121,6 +123,25 @@ def batch_create_cases(
     for obj in case_objs:
         db.refresh(obj)
     return case_objs
+
+
+@router.post(
+    "/api/cases/batch-delete",
+    response_model=TestCaseBatchDeleteResponse,
+    summary="批量删除选中的测试用例",
+)
+def batch_delete_cases(
+    payload: TestCaseBatchDelete,
+    db: Session = Depends(get_db),
+) -> TestCaseBatchDeleteResponse:
+    unique_ids = list(dict.fromkeys(payload.case_ids))
+    rows = list(
+        db.execute(select(TestCase).where(TestCase.id.in_(unique_ids))).scalars().all()
+    )
+    for row in rows:
+        db.delete(row)
+    db.commit()
+    return TestCaseBatchDeleteResponse(deleted_count=len(rows))
 
 
 @router.get("/api/cases/{case_id}", response_model=TestCaseRead, summary="获取单条用例详情")

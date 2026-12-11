@@ -115,7 +115,25 @@ def test_extract_empty_and_unsupported_rules() -> None:
 
     weird_rules = [
         {"source": "body", "expression": "$.a"},  # 缺 var_name
-        {"var_name": "x", "source": "cookie", "expression": "sid"},  # 未知 source
+        {"var_name": "x", "source": "unknown_src", "expression": "sid"},  # 未知 source
         {"var_name": "a", "source": "body", "expression": "$.a"},  # 正常规则
     ]
     assert extract_variables(response_data, weird_rules) == {"a": 1}
+
+
+def test_extract_from_cookie_with_secure_attribute() -> None:
+    """支持从带 Secure/HttpOnly 的 Set-Cookie 响应头中提取纯净 Cookie 值。"""
+    response_data = {
+        "status_code": 200,
+        "headers": {
+            "Set-Cookie": "SESSION_ID=7F54B390389DA70E; Path=/; Secure; HttpOnly; SameSite=Lax"
+        },
+        "body": {"id": "u-1"},
+    }
+    rules = [
+        {"var_name": "session_id", "source": "cookie", "expression": "SESSION_ID"},
+        {"var_name": "missing_ck", "source": "cookie", "expression": "NOT_EXIST"},
+    ]
+
+    result = extract_variables(response_data, rules)
+    assert result == {"session_id": "7F54B390389DA70E"}

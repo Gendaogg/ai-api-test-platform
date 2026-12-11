@@ -1,6 +1,10 @@
 import pytest
 
-from app.services.swagger_parser import parse_openapi_spec
+from app.services.swagger_parser import (
+    load_spec_from_text,
+    parse_api_document,
+    parse_openapi_spec,
+)
 
 
 def test_parse_openapi3_with_ref_anyof_and_bearer_security() -> None:
@@ -148,3 +152,90 @@ def test_parse_invalid_spec_raises_value_error() -> None:
     """缺少 paths 的非法文档应明确抛出 ValueError。"""
     with pytest.raises(ValueError, match="missing 'paths'"):
         parse_openapi_spec({"openapi": "3.0.0"})
+
+
+def test_parse_openapi_yaml_and_convert_path_params() -> None:
+    """支持 OpenAPI 3.0 YAML 文本直接解析，并自动将 {oid} 转为 {{oid}}。"""
+    yaml_text = """
+openapi: 3.0.0
+info:
+  title: farm management app
+  version: 1.0.0
+paths:
+  /api/auth/login:
+    post:
+      summary: 用户登录
+      requestBody:
+        content:
+          application/json:
+            example:
+              email: 1@1.com
+              password: '123'
+  /api/organization/{oid}:
+    patch:
+      summary: 更新组织
+      requestBody:
+        content:
+          application/json:
+            example:
+              name: PATCH
+              location: PATCH Street
+"""
+    spec = load_spec_from_text(yaml_text)
+    endpoints, fmt = parse_api_document(spec, convert_path_params=True)
+
+    assert fmt == "openapi"
+    assert len(endpoints) == 2
+    assert endpoints[0].path == "/api/auth/login"
+    assert endpoints[0].body_schema == {"email": "1@1.com", "password": "123"}
+    assert endpoints[1].path == "/api/organization/{{oid}}"
+    assert endpoints[1].method == "PATCH"
+
+
+def test_parse_postman_collection_v2_1_with_nested_folders() -> None:
+    """支持 Postman Collection v2.1 JSON（含多层目录、:uid 路径变量、Query、Body 和 Bearer 鉴权）。"""
+    postman_json = """
+{
+  "info": {
+    "name": "Farm API",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "auth": { "type": "bearer" },
+  "item": [
+    {
+      "name": "User",
+      "item": [
+        {
+          "name": "更新用户",
+          "request": {
+            "method": "PATCH",
+            "header": [{"key": "X-Tenant", "value": "farm"}],
+            "url": {
+              "raw": "{{base_url}}/api/user/:uid?dry_run=false",
+              "path": ["api", "user", ":uid"],
+              "query": [{"key": "dry_run", "value": "false"}]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\\"name\\": \\"Updated\\"}"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}
+"""
+    spec = load_spec_from_text(postman_json)
+    endpoints, fmt = parse_api_document(spec, convert_path_params=True)
+
+    assert fmt == "postman"
+    assert len(endpoints) == 1
+    ep = endpoints[0]
+    assert ep.name == "[User] 更新用户"
+    assert ep.method == "PATCH"
+    assert ep.path == "/api/user/{{uid}}"
+    assert ep.params_schema == {"dry_run": "false"}
+    assert ep.body_schema == {"name": "Updated"}
+    assert ep.headers_schema["X-Tenant"] == "farm"
+    assert ep.headers_schema["Authorization"] == "Bearer {{token}}"

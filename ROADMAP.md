@@ -122,7 +122,7 @@
   - **验收标准**：本地执行 `docker compose up --build` 后，仅通过一个端口即可访问完整前后端服务。
   - **面试要点**：为什么 Nginx 要调大 `proxy_read_timeout`？如何避免容器重启后 SQLite 数据丢失？
 
-- [ ] **5.2 GitHub Actions CI 流水线与文档沉淀**
+- [x] **5.2 GitHub Actions CI 流水线与文档沉淀**
   - **目标文件**：`.github/workflows/ci.yml`、`README.md`
   - **动手步骤**：配置 Push/PR 自动运行后端 `pytest` 单元测试；整理项目架构图、本地/Docker 启动说明、以及你在开发过程中真实遇到并解决的 2~3 个排错记录。
   - **验收标准**：推送到 GitHub 后 Actions 绿灯通过。
