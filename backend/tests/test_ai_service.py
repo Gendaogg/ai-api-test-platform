@@ -254,6 +254,8 @@ def test_probe_endpoint_sample_and_prompt_injection() -> None:
     generate_test_cases(
         endpoint_info={"name": "用户登录", "method": "POST", "path": "/api/auth/login"},
         project_convention="所有接口直接平铺返回 JSON，无 code/data 包裹",
+        available_env_vars=["email", "password"],
+        project_path_vars=["oid", "uid"],
         live_probe_sample=sample,
         client=fake_llm,
         model="fake-model",
@@ -261,6 +263,10 @@ def test_probe_endpoint_sample_and_prompt_injection() -> None:
 
     sent_user_prompt = fake_llm.completions.recorded_messages[0][1]["content"]
     assert "project_convention" in sent_user_prompt
+    assert "available_env_vars" in sent_user_prompt
+    assert "password" in sent_user_prompt
+    assert "project_path_vars" in sent_user_prompt
+    assert "oid" in sent_user_prompt
     assert "live_probe_sample" in sent_user_prompt
     assert "SESSION_ID" in sent_user_prompt
 

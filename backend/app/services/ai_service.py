@@ -50,6 +50,16 @@ CASE_GENERATION_SYSTEM_PROMPT = """你是一名资深测试开发工程师（SDE
    - 例如：若真实响应直接平铺返回 {"id": "...", "email": "..."}，则断言 $.id exists，绝不要凭空捏造 $.code 或 $.data；
    - 例如：若探针检测到下发了 Cookie（如 SESSION_ID），则使用 {"var_name": "session_id", "source": "cookie", "expression": "SESSION_ID"} 提取。
 3. 如果接口信息、项目规范和探针中**均未提供响应体结构**，请遵循保守断言原则：只断言确定的 status_code（异常场景可用 neq 200 或合理的 4xx）与 response_time，**禁止凭空臆造不存在的 jsonpath 字段或业务错误码**！
+4. **异常响应（4xx/5xx）不猜 Body 与状态码**：
+   - 异常状态码必须优先选用接口「【预期响应】」中实际列出的状态码（例如文档仅列了 401 而未列 400 时，异常用例应断言 401，不要硬猜 400）；
+   - 除非文档的「【预期响应】」或探针中明确给出了该 4xx/5xx 状态码的 JSON 响应体结构，否则异常用例**只能断言 `status_code` 和 `response_time`**，严禁臆造 `$.error`、`$.message`、`$.status`、`$.timestamp` 或对报错文案做脆弱的子串 `contains` 断言！
+5. **不把 Schema 示例/枚举首项当真实值硬编码 `eq`**：
+   - 对于 `id`、`role`、`name`、`created_at` 等依赖数据库真实状态的返回字段，应使用 `exists`（`expected: true`），**禁止拿 Schema 示例默认值（如枚举首项 `"ROOT"`）写死 `eq`**；只有本次请求入参明确传入的字段（如刚提交的 `email` 或新建的 `name`）才适合用 `eq` 校验。
+   - 查询列表接口（返回数组）在未确保一定有数据时，不要强行断言 `$.[0].id exists`，只断言 `status_code` 和 `response_time` 即可。
+   - 边界用例只针对文档明确写出的约束（`required` / `minLength` / `maxLength` / `format` / `enum`），禁止编造文档未声明的规则（如自创“不能包含大写字母”）。
+6. **跨接口变量名强制对齐（极其重要）**：
+   - 若输入提供了 `available_env_vars`，引用环境测试账号或全局变量时**必须严格使用其中真实存在的变量名**（如 `{{email}}`、`{{password}}`），严禁编造不存在的变量名（如 `{{global_test_email}}`）；注意只有登录/鉴权接口才使用环境里的已有账号，**「创建/注册新用户」的正向用例必须使用新的不重复邮箱（如 `autotest_user01@example.com`）**，避免撞 409 冲突！
+   - 若输入提供了 `project_path_vars`（项目接口路径中实际使用的路径占位符，如 `["oid", "uid"]`），则上游创建/查询接口提取资源 ID 时**必须优先使用匹配的变量名**（如组织 ID 提取为 `oid`、用户 ID 提取为 `uid`），不要另起 `org_id` / `user_id` 导致下游 `{{oid}}` / `{{uid}}` 无法渲染！
 
 【字段 Schema 严格规范】
 每条用例对象必须包含：
@@ -62,7 +72,7 @@ CASE_GENERATION_SYSTEM_PROMPT = """你是一名资深测试开发工程师（SDE
 - "extractors": 数组，元素格式为 {"var_name": "<变量名>", "source": "body|header|cookie|status_code", "expression": "<JSONPath/Header名/Cookie名>"}，无则 []
 - "assertions": 非空数组（至少 1 条），元素格式为：
   - {"type": "status_code", "operator": "eq|neq|lt|gt", "expected": 200}
-  - {"type": "jsonpath", "expression": "<真实存在的JSONPath>", "operator": "eq|neq|contains|exists|lt|gt", "expected": "<期望值>"}
+  - {"type": "jsonpath", "expression": "<真实存在的JSONPath>", "operator": "eq|neq|contains|exists|lt|gt", "expected": "<期望值；注意 operator 为 exists 时请填布尔值 true，不要填字符串 ''>"}
   - {"type": "response_time", "operator": "lt|gt", "expected": 1000}
 
 严禁使用上述枚举值之外的 category / source / type / operator！"""
@@ -237,11 +247,17 @@ def _build_endpoint_user_prompt(
     count: int,
     extra_requirement: str | None = None,
     project_convention: str | None = None,
+    available_env_vars: list[str] | None = None,
+    project_path_vars: list[str] | None = None,
     live_probe_sample: dict[str, Any] | None = None,
 ) -> str:
     payload: dict[str, Any] = {"endpoint": endpoint_info}
     if project_convention:
         payload["project_convention"] = project_convention
+    if available_env_vars:
+        payload["available_env_vars"] = available_env_vars
+    if project_path_vars:
+        payload["project_path_vars"] = project_path_vars
     if live_probe_sample and live_probe_sample.get("ok"):
         payload["live_probe_sample"] = live_probe_sample
 
@@ -260,6 +276,8 @@ def generate_test_cases(
     count: int = 6,
     extra_requirement: str | None = None,
     project_convention: str | None = None,
+    available_env_vars: list[str] | None = None,
+    project_path_vars: list[str] | None = None,
     live_probe_sample: dict[str, Any] | None = None,
     max_retries: int = 2,
     client: Any | None = None,
@@ -278,6 +296,8 @@ def generate_test_cases(
                 count=count,
                 extra_requirement=extra_requirement,
                 project_convention=project_convention,
+                available_env_vars=available_env_vars,
+                project_path_vars=project_path_vars,
                 live_probe_sample=live_probe_sample,
             ),
         },

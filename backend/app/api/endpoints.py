@@ -4,6 +4,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
+from app.engine.context import VAR_PATTERN
 from app.models.endpoint import ApiEndpoint
 from app.models.environment import Environment
 from app.models.project import Project
@@ -323,6 +324,34 @@ def ai_generate_cases_for_endpoint(
     project = db.get(Project, endpoint.project_id)
     project_convention = (project.description or "").strip() if project else None
 
+    # 收集当前项目所有环境已配置的全局变量名（仅传键名，绝不向大模型泄露真实密码值）
+    project_envs = list(
+        db.execute(
+            select(Environment).where(Environment.project_id == endpoint.project_id)
+        )
+        .scalars()
+        .all()
+    )
+    available_env_vars = sorted(
+        {str(k) for env_item in project_envs for k in (env_item.variables or {}).keys()}
+    )
+
+    # 收集项目所有接口路径里的 {{var}} 占位符（如 oid、uid），让 AI 提取变量时自动统一命名
+    project_endpoints = list(
+        db.execute(
+            select(ApiEndpoint).where(ApiEndpoint.project_id == endpoint.project_id)
+        )
+        .scalars()
+        .all()
+    )
+    project_path_vars = sorted(
+        {
+            match.group(1)
+            for ep in project_endpoints
+            for match in VAR_PATTERN.finditer(ep.path or "")
+        }
+    )
+
     # 优先复用前端手动试跑已确认的响应样本，避免重复发请求；否则按 probe_env_id 自动试探
     probe_summary = req.probe_sample
     if probe_summary is None and req.probe_env_id is not None:
@@ -345,6 +374,8 @@ def ai_generate_cases_for_endpoint(
             count=req.count,
             extra_requirement=req.extra_requirement,
             project_convention=project_convention or None,
+            available_env_vars=available_env_vars or None,
+            project_path_vars=project_path_vars or None,
             live_probe_sample=probe_summary,
             model=req.model.strip() if req.model else None,
         )

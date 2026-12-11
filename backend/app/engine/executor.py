@@ -183,8 +183,9 @@ class CaseExecutor:
         if extracted_vars:
             self.context.update(extracted_vars)
 
-        # 5. 执行多维度断言并汇总状态
-        assertion_results = evaluate_assertions(response_data, case.assertions)
+        # 5. 执行多维度断言（先渲染断言中的 {{var}} 动态期望值）并汇总状态
+        rendered_assertions = self.context.render(case.assertions or [])
+        assertion_results = evaluate_assertions(response_data, rendered_assertions)
         status = "passed" if all_assertions_passed(assertion_results) else "failed"
 
         return CaseExecutionResult(

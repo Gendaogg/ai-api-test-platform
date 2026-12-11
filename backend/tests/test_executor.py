@@ -257,3 +257,29 @@ def test_chained_secure_cookie_extraction_over_plain_http() -> None:
     assert results[0].status == "passed"
     assert results[0].extracted_vars == {"session_id": "ABC123XYZ"}
     assert results[1].status == "passed"
+
+
+def test_assertion_expected_renders_context_variables() -> None:
+    """断言规则中的 {{var}} 期望值也能按当前上下文自动渲染。"""
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status_code=200, json={"email": "1@1.com", "id": "u-1"})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        ctx = RuntimeContext({"email": "1@1.com"})
+        executor = CaseExecutor(base_url="http://mock.local", context=ctx, client=client)
+        result = executor.run_case(
+            CaseSpec(
+                case_id=42,
+                case_name="动态断言期望值渲染",
+                method="GET",
+                path="/api/user/me",
+                assertions=[
+                    {"type": "status_code", "operator": "eq", "expected": 200},
+                    {"type": "jsonpath", "expression": "$.email", "operator": "eq", "expected": "{{email}}"},
+                ],
+            )
+        )
+
+    assert result.status == "passed"
+    assert result.assertion_results[1]["rule"]["expected"] == "1@1.com"

@@ -80,15 +80,17 @@ def test_exists_operator_including_null_and_missing_fields() -> None:
     resp = _sample_response()
     rules = [
         {"type": "jsonpath", "expression": "$.data.token", "operator": "exists"},
+        {"type": "jsonpath", "expression": "$.data.token", "operator": "exists", "expected": ""},
         {"type": "jsonpath", "expression": "$.data.note", "operator": "exists"},
         {"type": "jsonpath", "expression": "$.data.not_here", "operator": "exists"},
         {"type": "jsonpath", "expression": "$.data.not_here", "operator": "exists", "expected": False},
+        {"type": "jsonpath", "expression": "$.data.not_here", "operator": "exists", "expected": "false"},
         {"type": "jsonpath", "expression": "$.data.token", "operator": "exists", "expected": False},
     ]
 
     results = evaluate_assertions(resp, rules)
 
-    assert [r["passed"] for r in results] == [True, True, False, True, False]
+    assert [r["passed"] for r in results] == [True, True, True, False, True, True, False]
 
 
 def test_gt_lt_with_numbers_and_invalid_types() -> None:

@@ -156,7 +156,12 @@ def evaluate_assertions(
                 )
                 continue
 
-            expected_exists = True if expected is None else bool(expected)
+            if expected is None or (isinstance(expected, str) and expected.strip() == ""):
+                expected_exists = True
+            elif isinstance(expected, str):
+                expected_exists = expected.strip().lower() not in {"false", "0", "no"}
+            else:
+                expected_exists = bool(expected)
             passed = found == expected_exists
             if passed:
                 msg = "Passed"

@@ -1201,12 +1201,16 @@ async function openBatchAiDrawer() {
     return
   }
 
-  // 登录类接口自动排在前面，便于生成后用例按依赖顺序排列
-  const ordered = [...selectedEndpoints.value].sort((a, b) => {
-    const aLogin = a.path.toLowerCase().includes('login') ? 0 : 1
-    const bLogin = b.path.toLowerCase().includes('login') ? 0 : 1
-    return aLogin - bLogin || a.id - b.id
-  })
+  // 登录类接口排最前，普通业务接口居中，登出类接口排最后（避免中途销毁 Session 导致后续 401）
+  const priorityOf = (ep) => {
+    const p = ep.path.toLowerCase()
+    if (p.includes('login')) return 0
+    if (p.includes('logout')) return 2
+    return 1
+  }
+  const ordered = [...selectedEndpoints.value].sort(
+    (a, b) => priorityOf(a) - priorityOf(b) || a.id - b.id
+  )
 
   batchItems.value = ordered.map((ep, idx) => ({
     orderOffset: idx * 100,
