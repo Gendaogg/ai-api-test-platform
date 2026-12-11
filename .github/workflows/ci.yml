@@ -1,0 +1,87 @@
+name: CI Pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  backend-tests:
+    name: Backend Unit Tests & Engine Purity Check
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: "pip"
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt
+
+      - name: Verify execution engine purity (no FastAPI / SQLAlchemy imports)
+        run: |
+          if grep -rnE "(fastapi|sqlalchemy)" backend/app/engine/; then
+            echo "ERROR: backend/app/engine/ must stay pure Python!"
+            exit 1
+          fi
+          echo "Engine purity check passed."
+
+      - name: Run pytest unit test suite
+        env:
+          DATABASE_URL: sqlite:///./data/ci_test.db
+          LLM_API_KEY: ci_mock_key_not_used
+          WEBHOOK_TOKEN: ci_mock_webhook_token
+        run: PYTHONPATH=backend pytest backend/tests/ -v
+
+  frontend-build:
+    name: Frontend Production Build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies & build
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+  trigger-webhook-regression:
+    name: Optional Cloud Webhook Regression
+    needs: [backend-tests, frontend-build]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Trigger remote API regression via Webhook (if configured)
+        env:
+          DEPLOY_WEBHOOK_URL: ${{ secrets.DEPLOY_WEBHOOK_URL }}
+          WEBHOOK_TOKEN: ${{ secrets.WEBHOOK_TOKEN }}
+        run: |
+          if [ -z "$DEPLOY_WEBHOOK_URL" ] || [ -z "$WEBHOOK_TOKEN" ]; then
+            echo "DEPLOY_WEBHOOK_URL or WEBHOOK_TOKEN secret not set; skipping remote webhook trigger."
+            exit 0
+          fi
+          curl --fail-with-body -sS -X POST "$DEPLOY_WEBHOOK_URL" \
+            -H "X-Webhook-Token: $WEBHOOK_TOKEN" \
+            -H "Content-Type: application/json"
+          echo ""
+          echo "Remote regression task queued successfully."

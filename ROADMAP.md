@@ -116,7 +116,7 @@
 
 ## 阶段 5：Docker 容器化、CI/CD 与简历复盘
 
-- [ ] **5.1 Docker Compose 容器化与 Nginx 反向代理**
+- [x] **5.1 Docker Compose 容器化与 Nginx 反向代理**
   - **目标文件**：`backend/Dockerfile`、`frontend/Dockerfile`、`frontend/nginx.conf`、`docker-compose.yml`
   - **动手步骤**：配置 Nginx `/api/` 反向代理与 `proxy_read_timeout 120s`；配置容器内存限制（backend 512m / frontend 128m）与 SQLite 数据卷持久化。
   - **验收标准**：本地执行 `docker compose up --build` 后，仅通过一个端口即可访问完整前后端服务。
