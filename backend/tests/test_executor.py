@@ -1,0 +1,207 @@
+import json
+
+import httpx
+
+from app.engine.context import RuntimeContext
+from app.engine.executor import (
+    MAX_RESPONSE_BODY_BYTES,
+    TRUNCATED_SUFFIX,
+    CaseExecutor,
+    CaseSpec,
+)
+
+
+def test_chained_login_and_authenticated_order_query() -> None:
+    """用 MockTransport 验证：登录提取 Token/uid/trace_id -> 下游携带鉴权通过。"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/api/login":
+            payload = json.loads(request.content.decode("utf-8"))
+            assert payload == {"username": "tester01", "password": "secret"}
+            return httpx.Response(
+                status_code=200,
+                headers={"X-Trace-Id": "trace-2026"},
+                json={
+                    "code": 0,
+                    "data": {"access_token": "jwt_tok_888", "user_id": 42},
+                },
+            )
+
+        if request.method == "GET" and request.url.path == "/api/orders/42":
+            if request.headers.get("Authorization") != "Bearer jwt_tok_888":
+                return httpx.Response(status_code=401, json={"code": 401, "msg": "unauthorized"})
+            assert request.headers.get("X-Trace-Id") == "trace-2026"
+            return httpx.Response(
+                status_code=200,
+                json={"code": 0, "data": {"order_id": 1001, "owner_id": 42}},
+            )
+
+        return httpx.Response(status_code=404, json={"code": 404, "msg": "not found"})
+
+    mock_client = httpx.Client(transport=httpx.MockTransport(handler))
+    ctx = RuntimeContext({"username": "tester01", "password": "secret"})
+    executor = CaseExecutor(
+        base_url="https://mock.local/",
+        context=ctx,
+        client=mock_client,
+    )
+
+    cases = [
+        CaseSpec(
+            case_id=1,
+            case_name="用户登录获取 Token",
+            method="POST",
+            path="/api/login",
+            body={"username": "{{username}}", "password": "{{password}}"},
+            extractors=[
+                {"var_name": "token", "source": "body", "expression": "$.data.access_token"},
+                {"var_name": "uid", "source": "body", "expression": "$.data.user_id"},
+                {"var_name": "trace_id", "source": "header", "expression": "x-trace-id"},
+            ],
+            assertions=[
+                {"type": "status_code", "operator": "eq", "expected": 200},
+                {"type": "jsonpath", "expression": "$.code", "operator": "eq", "expected": 0},
+            ],
+        ),
+        CaseSpec(
+            case_id=2,
+            case_name="携带 Token 查询用户订单",
+            method="GET",
+            path="/api/orders/{{uid}}",
+            headers={
+                "Authorization": "Bearer {{token}}",
+                "X-Trace-Id": "{{trace_id}}",
+            },
+            assertions=[
+                {"type": "status_code", "operator": "eq", "expected": 200},
+                {"type": "jsonpath", "expression": "$.data.owner_id", "operator": "eq", "expected": 42},
+                {"type": "response_time", "operator": "lt", "expected": 2000},
+            ],
+        ),
+    ]
+
+    with mock_client:
+        results = executor.run_suite(cases)
+
+    assert len(results) == 2
+    assert results[0].status == "passed"
+    assert results[0].extracted_vars == {
+        "token": "jwt_tok_888",
+        "uid": 42,
+        "trace_id": "trace-2026",
+    }
+    assert results[1].status == "passed"
+    # 验证请求快照保存的是变量替换后的真实 URL 和 Header
+    assert results[1].request_snapshot["url"] == "https://mock.local/api/orders/42"
+    assert results[1].request_snapshot["headers"]["Authorization"] == "Bearer jwt_tok_888"
+
+
+def test_assertion_failure_marks_case_failed() -> None:
+    """收到 500 响应时，用例标记为 failed 并记录完整断言失败明细。"""
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status_code=500, json={"code": 5000, "msg": "internal error"})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        executor = CaseExecutor(base_url="https://mock.local", client=client)
+        result = executor.run_case(
+            CaseSpec(
+                case_id=3,
+                case_name="异常接口",
+                method="GET",
+                path="/api/buggy",
+                assertions=[
+                    {"type": "status_code", "operator": "eq", "expected": 200},
+                    {"type": "jsonpath", "expression": "$.code", "operator": "eq", "expected": 0},
+                ],
+            )
+        )
+
+    assert result.status == "failed"
+    assert result.response_status == 500
+    assert [a["passed"] for a in result.assertion_results] == [False, False]
+    assert result.error_message is None
+
+
+def test_network_timeout_marks_error_and_continues_suite() -> None:
+    """网络超时记为 error 且不进断言器，同时不影响后续用例继续执行。"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/slow":
+            raise httpx.ConnectTimeout("timed out connecting to host")
+        return httpx.Response(status_code=200, json={"ok": True})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        executor = CaseExecutor(base_url="https://mock.local", client=client)
+        results = executor.run_suite(
+            [
+                CaseSpec(
+                    case_id=10,
+                    case_name="超时接口",
+                    method="GET",
+                    path="/api/slow",
+                    assertions=[{"type": "status_code", "operator": "eq", "expected": 200}],
+                ),
+                CaseSpec(
+                    case_id=11,
+                    case_name="正常接口",
+                    method="GET",
+                    path="/api/ping",
+                    assertions=[{"type": "status_code", "operator": "eq", "expected": 200}],
+                ),
+            ]
+        )
+
+    assert results[0].status == "error"
+    assert results[0].response_status is None
+    assert results[0].assertion_results == []
+    assert results[0].error_message is not None and "ConnectTimeout" in results[0].error_message
+    assert results[1].status == "passed"
+
+
+def test_large_response_body_truncated_to_10kb() -> None:
+    """超过 10KB 的响应体做截断保护并追加提示后缀。"""
+    huge_text = "A" * (MAX_RESPONSE_BODY_BYTES + 2048)
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status_code=200, text=huge_text)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        executor = CaseExecutor(base_url="https://mock.local", client=client)
+        result = executor.run_case(
+            CaseSpec(
+                case_id=20,
+                case_name="大响应体接口",
+                method="GET",
+                path="/api/huge",
+                assertions=[{"type": "status_code", "operator": "eq", "expected": 200}],
+            )
+        )
+
+    assert result.status == "passed"
+    assert result.response_body is not None
+    assert result.response_body.endswith(TRUNCATED_SUFFIX)
+    assert len(result.response_body.encode("utf-8")) <= MAX_RESPONSE_BODY_BYTES + len(
+        TRUNCATED_SUFFIX.encode("utf-8")
+    )
+
+
+def test_post_empty_body_preserved_and_get_empty_body_omitted() -> None:
+    """POST 空对象 {} 正常发送（支持缺参边界测试）；GET 默认 {} 不发送请求体。"""
+    seen_bodies: list[bytes] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_bodies.append(request.content)
+        return httpx.Response(status_code=200, json={"ok": True})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        executor = CaseExecutor(base_url="https://mock.local", client=client)
+        executor.run_suite(
+            [
+                CaseSpec(case_id=30, case_name="POST空体", method="POST", path="/api/create", body={}),
+                CaseSpec(case_id=31, case_name="GET默认空体", method="GET", path="/api/list", body={}),
+            ]
+        )
+
+    assert seen_bodies[0] == b"{}"
+    assert seen_bodies[1] == b""

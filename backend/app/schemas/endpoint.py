@@ -1,0 +1,85 @@
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+HttpMethod = Literal["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"]
+
+
+class EndpointCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=150, description="接口名称")
+    method: HttpMethod = Field(..., description="HTTP 方法")
+    path: str = Field(..., min_length=1, max_length=255, description="接口路径，如 /api/v1/login")
+    headers_schema: dict[str, Any] = Field(default_factory=dict)
+    params_schema: dict[str, Any] = Field(default_factory=dict)
+    body_schema: dict[str, Any] = Field(default_factory=dict)
+    description: str | None = None
+
+    @field_validator("method", mode="before")
+    @classmethod
+    def normalize_method(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip().upper()
+        return value
+
+
+class EndpointUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=150)
+    method: HttpMethod | None = None
+    path: str | None = Field(default=None, min_length=1, max_length=255)
+    headers_schema: dict[str, Any] | None = None
+    params_schema: dict[str, Any] | None = None
+    body_schema: dict[str, Any] | None = None
+    description: str | None = None
+
+    @field_validator("method", mode="before")
+    @classmethod
+    def normalize_method(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip().upper()
+        return value
+
+
+class EndpointRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    project_id: int
+    name: str
+    method: str
+    path: str
+    headers_schema: dict[str, Any]
+    params_schema: dict[str, Any]
+    body_schema: dict[str, Any]
+    description: str | None
+
+
+class SwaggerImportRequest(BaseModel):
+    spec: dict[str, Any] | None = Field(
+        default=None,
+        description="直接粘贴的 OpenAPI 3.x / Swagger 2.0 JSON 对象",
+    )
+    spec_url: str | None = Field(
+        default=None,
+        description="远程 OpenAPI JSON 地址（如 http://127.0.0.1:8000/openapi.json）",
+    )
+    path_prefix: str | None = Field(
+        default=None,
+        description="可选路径前缀过滤（例如填 '/api/mock-target' 只导入靶场接口）",
+    )
+    overwrite: bool = Field(
+        default=False,
+        description="遇到同 method + path 的已存在接口时，True=覆盖更新，False=跳过",
+    )
+
+    @model_validator(mode="after")
+    def check_spec_or_url(self) -> "SwaggerImportRequest":
+        if self.spec is None and not self.spec_url:
+            raise ValueError("Must provide either 'spec' (JSON object) or 'spec_url'")
+        return self
+
+
+class SwaggerImportResponse(BaseModel):
+    created_count: int
+    updated_count: int
+    skipped_count: int
+    endpoints: list[EndpointRead]

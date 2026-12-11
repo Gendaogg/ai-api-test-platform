@@ -1,0 +1,725 @@
+<template>
+  <el-card shadow="never" class="page-card">
+    <template #header>
+      <div class="toolbar">
+        <div class="toolbar-left">
+          <el-input
+            v-model="keyword"
+            placeholder="搜索接口名称或路径"
+            clearable
+            :prefix-icon="Search"
+            style="width: 240px"
+          />
+          <el-select v-model="filterMethod" placeholder="全部方法" clearable style="width: 120px">
+            <el-option v-for="m in ['GET', 'POST', 'PUT', 'DELETE', 'PATCH']" :key="m" :value="m" />
+          </el-select>
+        </div>
+
+        <div class="toolbar-right">
+          <el-button
+            :icon="Upload"
+            :disabled="!projectState.currentProjectId"
+            @click="openSwaggerDialog"
+          >
+            导入 Swagger
+          </el-button>
+          <el-button
+            type="primary"
+            :icon="Plus"
+            :disabled="!projectState.currentProjectId"
+            @click="openEndpointDialog()"
+          >
+            新增接口
+          </el-button>
+        </div>
+      </div>
+    </template>
+
+    <el-empty v-if="!projectState.currentProjectId" description="请先在顶部选择或创建一个项目" />
+
+    <template v-else>
+      <el-table
+        :data="pagedEndpoints"
+        v-loading="loading"
+        border
+        stripe
+        empty-text="暂无接口，可点击右上角导入 Swagger 文档或手动新增"
+      >
+        <el-table-column prop="id" label="ID" width="64" align="center" />
+        <el-table-column prop="method" label="方法" width="90" align="center">
+          <template #default="{ row }">
+            <el-tag :type="methodTagType(row.method)" effect="light" size="small">
+              {{ row.method }}
+            </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column prop="path" label="接口路径" min-width="230" show-overflow-tooltip>
+          <template #default="{ row }">
+            <span class="mono-text">{{ row.path }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column prop="name" label="接口名称" min-width="190" show-overflow-tooltip />
+        <el-table-column prop="description" label="业务说明" min-width="200" show-overflow-tooltip>
+          <template #default="{ row }">
+            <span class="desc-text">{{ row.description || '-' }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="操作" width="210" align="right" fixed="right">
+          <template #default="{ row }">
+            <el-button
+              type="primary"
+              plain
+              size="small"
+              :icon="MagicStick"
+              @click="openAiDrawer(row)"
+            >
+              AI 生成用例
+            </el-button>
+            <el-button type="primary" link size="small" @click="openEndpointDialog(row)">
+              编辑
+            </el-button>
+            <el-popconfirm title="确认删除该接口及关联用例？" @confirm="deleteEndpoint(row.id)">
+              <template #reference>
+                <el-button type="danger" link size="small">删除</el-button>
+              </template>
+            </el-popconfirm>
+          </template>
+        </el-table-column>
+      </el-table>
+
+      <div class="pagination-bar">
+        <el-pagination
+          v-model:current-page="currentPage"
+          v-model:page-size="pageSize"
+          :total="filteredEndpoints.length"
+          :page-sizes="[10, 20, 50]"
+          layout="total, sizes, prev, pager, next"
+          background
+        />
+      </div>
+    </template>
+
+    <!-- 手动新增 / 编辑接口弹窗 -->
+    <el-dialog
+      v-model="endpointDialogVisible"
+      :title="editingEndpointId ? '编辑接口' : '新增接口'"
+      width="620px"
+    >
+      <el-form :model="epForm" label-width="96px">
+        <el-form-item label="接口名称" required>
+          <el-input v-model="epForm.name" placeholder="例如：用户登录" />
+        </el-form-item>
+        <el-form-item label="请求方法" required>
+          <el-select v-model="epForm.method" style="width: 140px">
+            <el-option v-for="m in ['GET', 'POST', 'PUT', 'DELETE', 'PATCH']" :key="m" :value="m" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="接口路径" required>
+          <el-input v-model="epForm.path" placeholder="例如：/api/mock-target/orders/1001" />
+        </el-form-item>
+        <el-form-item label="业务说明">
+          <el-input
+            v-model="epForm.description"
+            type="textarea"
+            :rows="2"
+            placeholder="供 AI 生成测试用例参考"
+          />
+        </el-form-item>
+        <el-form-item label="Headers JSON">
+          <el-input v-model="epForm.headersText" type="textarea" :rows="2" />
+        </el-form-item>
+        <el-form-item label="Params JSON">
+          <el-input v-model="epForm.paramsText" type="textarea" :rows="2" />
+        </el-form-item>
+        <el-form-item label="Body JSON">
+          <el-input v-model="epForm.bodyText" type="textarea" :rows="3" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="endpointDialogVisible = false">取消</el-button>
+        <el-button type="primary" :loading="submitting" @click="saveEndpoint">保存</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 导入 Swagger / OpenAPI 弹窗 -->
+    <el-dialog v-model="swaggerDialogVisible" title="导入 Swagger / OpenAPI 文档" width="640px">
+      <div class="swagger-tip">
+        <span>演示快捷入口：</span>
+        <el-button type="primary" link @click="fillBuiltInMockSwagger">
+          填入本平台内置靶场文档 (/openapi.json)
+        </el-button>
+      </div>
+
+      <el-tabs v-model="swaggerTab">
+        <el-tab-pane label="通过 URL 导入" name="url">
+          <el-form label-width="110px">
+            <el-form-item label="OpenAPI URL" required>
+              <el-input
+                v-model="swaggerForm.spec_url"
+                placeholder="http://127.0.0.1:8000/openapi.json"
+              />
+            </el-form-item>
+          </el-form>
+        </el-tab-pane>
+        <el-tab-pane label="粘贴 JSON 导入" name="json">
+          <el-input
+            v-model="swaggerForm.specText"
+            type="textarea"
+            :rows="8"
+            placeholder='粘贴完整的 OpenAPI 3.0 / Swagger 2.0 JSON 内容，如 {"openapi": "3.0.0", "paths": {...}}'
+          />
+        </el-tab-pane>
+      </el-tabs>
+
+      <el-form label-width="110px" style="margin-top: 12px">
+        <el-form-item label="路径前缀过滤">
+          <el-input
+            v-model="swaggerForm.path_prefix"
+            placeholder="可选，如 /api/mock-target（留空导入全部接口）"
+          />
+        </el-form-item>
+        <el-form-item label="重复接口策略">
+          <el-switch
+            v-model="swaggerForm.overwrite"
+            active-text="覆盖更新"
+            inactive-text="自动跳过"
+          />
+        </el-form-item>
+      </el-form>
+
+      <template #footer>
+        <el-button @click="swaggerDialogVisible = false">取消</el-button>
+        <el-button type="primary" :loading="importing" @click="submitSwaggerImport">
+          解析并导入
+        </el-button>
+      </template>
+    </el-dialog>
+
+    <!-- AI 生成结构化用例预览抽屉 -->
+    <el-drawer
+      v-model="aiDrawerVisible"
+      :title="`AI 生成测试用例 — ${aiTargetEndpoint?.name || ''}`"
+      size="66%"
+      destroy-on-close
+    >
+      <div v-if="aiTargetEndpoint" class="ai-drawer-body">
+        <div class="ai-controls">
+          <div v-if="aiConfig" class="ai-config-bar">
+            <span class="control-label">当前接入点</span>
+            <span class="mono-text">{{ aiConfig.base_url }}</span>
+            <el-tag
+              :type="aiConfig.api_key_configured ? 'success' : 'danger'"
+              effect="plain"
+              size="small"
+            >
+              Key: {{ aiConfig.api_key_masked }}
+            </el-tag>
+          </div>
+          <div class="ai-target-line">
+            <el-tag :type="methodTagType(aiTargetEndpoint.method)" effect="light" size="small">
+              {{ aiTargetEndpoint.method }}
+            </el-tag>
+            <span class="mono-text">{{ aiTargetEndpoint.path }}</span>
+            <span class="divider-dot" />
+            <span class="control-label">模型</span>
+            <el-select
+              v-model="aiForm.model"
+              filterable
+              allow-create
+              default-first-option
+              placeholder="选择或输入模型 ID"
+              size="small"
+              style="width: 210px"
+            >
+              <el-option
+                v-for="m in aiConfig?.available_models || []"
+                :key="m"
+                :label="m"
+                :value="m"
+              />
+            </el-select>
+            <span class="divider-dot" />
+            <span class="control-label">生成条数</span>
+            <el-input-number v-model="aiForm.count" :min="5" :max="8" size="small" />
+          </div>
+          <div class="ai-extra-row">
+            <el-input
+              v-model="aiForm.extra_requirement"
+              placeholder="可选：补充测试上下文（例如账号 tester01 / 123456，订单号 1001）"
+            />
+            <el-button
+              type="primary"
+              :icon="MagicStick"
+              :loading="aiGenerating"
+              @click="runAiGenerate"
+            >
+              {{ aiPreviewCases.length ? '重新生成' : '生成预览用例' }}
+            </el-button>
+          </div>
+        </div>
+
+        <div v-if="aiMeta" class="ai-meta">
+          <el-tag type="info" effect="plain" size="small">模型：{{ aiMeta.model }}</el-tag>
+          <el-tag type="success" effect="plain" size="small">
+            校验通过（尝试 {{ aiMeta.attempts }} 次）
+          </el-tag>
+          <span class="muted">
+            已勾选 {{ selectedAiCases.length }} / {{ aiPreviewCases.length }} 条（勾选确认后才入库）
+          </span>
+        </div>
+
+        <el-table
+          ref="aiTableRef"
+          :data="aiPreviewCases"
+          v-loading="aiGenerating"
+          element-loading-text="正在生成正向、边界、安全三类用例并执行结构化校验..."
+          border
+          stripe
+          max-height="500"
+          empty-text="点击上方「生成预览用例」获取结构化建议"
+          @selection-change="handleAiSelectionChange"
+        >
+          <el-table-column type="selection" width="46" />
+          <el-table-column type="expand">
+            <template #default="{ row }">
+              <div class="expand-detail">
+                <div><strong>Headers：</strong><span class="mono-text">{{ JSON.stringify(row.request_headers) }}</span></div>
+                <div><strong>Params：</strong><span class="mono-text">{{ JSON.stringify(row.request_params) }}</span></div>
+                <div><strong>Body：</strong><span class="mono-text">{{ JSON.stringify(row.request_body) }}</span></div>
+                <div><strong>提取规则：</strong><span class="mono-text">{{ JSON.stringify(row.extractors) }}</span></div>
+                <div><strong>断言规则：</strong><span class="mono-text">{{ JSON.stringify(row.assertions) }}</span></div>
+              </div>
+            </template>
+          </el-table-column>
+          <el-table-column prop="category" label="分类" width="98" align="center">
+            <template #default="{ row }">
+              <el-tag :type="categoryTagType(row.category)" effect="plain" size="small">
+                {{ categoryLabel(row.category) }}
+              </el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="用例名称" min-width="220">
+            <template #default="{ row }">
+              <el-input v-model="row.name" size="small" />
+            </template>
+          </el-table-column>
+          <el-table-column label="顺序" width="110" align="center">
+            <template #default="{ row }">
+              <el-input-number v-model="row.order_index" :min="0" size="small" style="width: 90px" />
+            </template>
+          </el-table-column>
+          <el-table-column label="断言数" width="76" align="center">
+            <template #default="{ row }">{{ row.assertions?.length || 0 }}</template>
+          </el-table-column>
+        </el-table>
+      </div>
+
+      <template #footer>
+        <div class="drawer-footer">
+          <el-button @click="aiDrawerVisible = false">关闭</el-button>
+          <el-button
+            type="primary"
+            :disabled="!selectedAiCases.length"
+            :loading="aiSaving"
+            @click="saveSelectedAiCases"
+          >
+            保存已勾选的 {{ selectedAiCases.length }} 条用例
+          </el-button>
+        </div>
+      </template>
+    </el-drawer>
+  </el-card>
+</template>
+
+<script setup>
+import { computed, nextTick, reactive, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
+import { MagicStick, Plus, Search, Upload } from '@element-plus/icons-vue'
+import { ElMessage } from 'element-plus'
+import { aiApi, casesApi, endpointsApi } from '../api'
+import { projectState } from '../stores/projectState'
+
+const router = useRouter()
+
+const endpoints = ref([])
+const loading = ref(false)
+const submitting = ref(false)
+
+const keyword = ref('')
+const filterMethod = ref('')
+const currentPage = ref(1)
+const pageSize = ref(10)
+
+const endpointDialogVisible = ref(false)
+const editingEndpointId = ref(null)
+const epForm = reactive({
+  name: '',
+  method: 'GET',
+  path: '',
+  description: '',
+  headersText: '{}',
+  paramsText: '{}',
+  bodyText: '{}',
+})
+
+const swaggerDialogVisible = ref(false)
+const swaggerTab = ref('url')
+const importing = ref(false)
+const swaggerForm = reactive({
+  spec_url: '',
+  specText: '',
+  path_prefix: '',
+  overwrite: true,
+})
+
+const aiDrawerVisible = ref(false)
+const aiTargetEndpoint = ref(null)
+const aiGenerating = ref(false)
+const aiSaving = ref(false)
+const aiConfig = ref(null)
+const aiForm = reactive({ count: 6, extra_requirement: '', model: '' })
+const aiMeta = ref(null)
+const aiPreviewCases = ref([])
+const selectedAiCases = ref([])
+const aiTableRef = ref(null)
+
+const filteredEndpoints = computed(() => {
+  const kw = keyword.value.trim().toLowerCase()
+  return endpoints.value.filter((ep) => {
+    const matchMethod = !filterMethod.value || ep.method === filterMethod.value
+    const matchKw =
+      !kw ||
+      ep.name.toLowerCase().includes(kw) ||
+      ep.path.toLowerCase().includes(kw)
+    return matchMethod && matchKw
+  })
+})
+
+const pagedEndpoints = computed(() => {
+  const start = (currentPage.value - 1) * pageSize.value
+  return filteredEndpoints.value.slice(start, start + pageSize.value)
+})
+
+watch([keyword, filterMethod], () => {
+  currentPage.value = 1
+})
+
+watch(
+  () => filteredEndpoints.value.length,
+  (len) => {
+    const maxPage = Math.max(1, Math.ceil(len / pageSize.value))
+    if (currentPage.value > maxPage) currentPage.value = maxPage
+  }
+)
+
+function methodTagType(method) {
+  const map = { GET: 'success', POST: 'primary', PUT: 'warning', DELETE: 'danger', PATCH: 'info' }
+  return map[method] || 'info'
+}
+
+function categoryTagType(category) {
+  const map = { functional: 'success', boundary: 'warning', security: 'danger' }
+  return map[category] || 'info'
+}
+
+function categoryLabel(category) {
+  const map = { functional: '正向功能', boundary: '边界异常', security: '安全合规' }
+  return map[category] || category
+}
+
+async function fetchEndpoints() {
+  currentPage.value = 1
+  if (!projectState.currentProjectId) {
+    endpoints.value = []
+    return
+  }
+  loading.value = true
+  try {
+    endpoints.value = await endpointsApi.list(projectState.currentProjectId)
+  } finally {
+    loading.value = false
+  }
+}
+
+watch(() => projectState.currentProjectId, fetchEndpoints, { immediate: true })
+
+function openEndpointDialog(row = null) {
+  editingEndpointId.value = row ? row.id : null
+  epForm.name = row ? row.name : ''
+  epForm.method = row ? row.method : 'GET'
+  epForm.path = row ? row.path : ''
+  epForm.description = row ? row.description || '' : ''
+  epForm.headersText = JSON.stringify(row?.headers_schema || {}, null, 2)
+  epForm.paramsText = JSON.stringify(row?.params_schema || {}, null, 2)
+  epForm.bodyText = JSON.stringify(row?.body_schema || {}, null, 2)
+  endpointDialogVisible.value = true
+}
+
+function parseJsonOrWarn(text, fieldName) {
+  try {
+    const parsed = JSON.parse(text || '{}')
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      ElMessage.warning(`${fieldName} 必须是 JSON 对象（例如 {}）`)
+      return null
+    }
+    return parsed
+  } catch {
+    ElMessage.warning(`${fieldName} 不是合法的 JSON 格式`)
+    return null
+  }
+}
+
+async function saveEndpoint() {
+  if (!epForm.name.trim() || !epForm.path.trim()) {
+    ElMessage.warning('请填写接口名称和路径')
+    return
+  }
+  const headers_schema = parseJsonOrWarn(epForm.headersText, 'Headers JSON')
+  const params_schema = parseJsonOrWarn(epForm.paramsText, 'Params JSON')
+  const body_schema = parseJsonOrWarn(epForm.bodyText, 'Body JSON')
+  if (!headers_schema || !params_schema || !body_schema) return
+
+  submitting.value = true
+  try {
+    const payload = {
+      name: epForm.name.trim(),
+      method: epForm.method,
+      path: epForm.path.trim(),
+      description: epForm.description.trim() || null,
+      headers_schema,
+      params_schema,
+      body_schema,
+    }
+    if (editingEndpointId.value) {
+      await endpointsApi.update(editingEndpointId.value, payload)
+      ElMessage.success('接口已更新')
+    } else {
+      await endpointsApi.create(projectState.currentProjectId, payload)
+      ElMessage.success('接口已创建')
+    }
+    endpointDialogVisible.value = false
+    await fetchEndpoints()
+  } finally {
+    submitting.value = false
+  }
+}
+
+async function deleteEndpoint(endpointId) {
+  await endpointsApi.remove(endpointId)
+  ElMessage.success('接口已删除')
+  await fetchEndpoints()
+}
+
+function openSwaggerDialog() {
+  swaggerTab.value = 'url'
+  swaggerDialogVisible.value = true
+}
+
+function fillBuiltInMockSwagger() {
+  swaggerTab.value = 'url'
+  swaggerForm.spec_url = 'http://127.0.0.1:8000/openapi.json'
+  swaggerForm.path_prefix = '/api/mock-target'
+  swaggerForm.overwrite = true
+}
+
+async function submitSwaggerImport() {
+  const payload = {
+    path_prefix: swaggerForm.path_prefix.trim() || null,
+    overwrite: swaggerForm.overwrite,
+  }
+  if (swaggerTab.value === 'url') {
+    if (!swaggerForm.spec_url.trim()) {
+      ElMessage.warning('请输入 OpenAPI JSON 地址')
+      return
+    }
+    payload.spec_url = swaggerForm.spec_url.trim()
+  } else {
+    try {
+      payload.spec = JSON.parse(swaggerForm.specText)
+    } catch {
+      ElMessage.warning('粘贴的内容不是合法的 JSON')
+      return
+    }
+  }
+
+  importing.value = true
+  try {
+    const res = await endpointsApi.importSwagger(projectState.currentProjectId, payload)
+    ElMessage.success(
+      `导入完成：新增 ${res.created_count} 条，更新 ${res.updated_count} 条，跳过 ${res.skipped_count} 条`
+    )
+    swaggerDialogVisible.value = false
+    await fetchEndpoints()
+  } finally {
+    importing.value = false
+  }
+}
+
+async function openAiDrawer(endpoint) {
+  aiTargetEndpoint.value = endpoint
+  aiForm.count = 6
+  aiForm.extra_requirement = ''
+  aiMeta.value = null
+  aiPreviewCases.value = []
+  selectedAiCases.value = []
+  aiDrawerVisible.value = true
+  try {
+    const cfg = await aiApi.getConfig()
+    aiConfig.value = cfg
+    if (!aiForm.model) {
+      aiForm.model = cfg.default_model
+    }
+  } catch {
+    // 忽略非关键配置拉取失败
+  }
+}
+
+async function runAiGenerate() {
+  if (!aiTargetEndpoint.value) return
+  aiGenerating.value = true
+  try {
+    const res = await endpointsApi.aiGenerateCases(aiTargetEndpoint.value.id, {
+      count: aiForm.count,
+      extra_requirement: aiForm.extra_requirement.trim() || null,
+      model: aiForm.model.trim() || null,
+    })
+    aiMeta.value = { model: res.model, attempts: res.attempts }
+    aiPreviewCases.value = res.cases || []
+    await nextTick()
+    if (aiTableRef.value) {
+      aiTableRef.value.clearSelection()
+      aiPreviewCases.value.forEach((row) => aiTableRef.value.toggleRowSelection(row, true))
+    }
+    ElMessage.success(`已生成 ${aiPreviewCases.value.length} 条结构化用例，请审核勾选后保存`)
+  } finally {
+    aiGenerating.value = false
+  }
+}
+
+function handleAiSelectionChange(rows) {
+  selectedAiCases.value = rows
+}
+
+async function saveSelectedAiCases() {
+  if (!selectedAiCases.value.length) return
+  aiSaving.value = true
+  try {
+    await casesApi.batchCreate(selectedAiCases.value)
+    ElMessage.success(`已保存 ${selectedAiCases.value.length} 条用例`)
+    aiDrawerVisible.value = false
+    router.push('/cases')
+  } finally {
+    aiSaving.value = false
+  }
+}
+</script>
+
+<style scoped>
+.toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.toolbar-left,
+.toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.desc-text {
+  color: #6b7280;
+  font-size: 13px;
+}
+
+.swagger-tip {
+  margin-bottom: 12px;
+  padding: 8px 12px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  font-size: 13px;
+  display: flex;
+  align-items: center;
+}
+
+.ai-drawer-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.ai-controls {
+  padding: 12px 14px;
+  background: #f8fafc;
+  border-radius: 6px;
+  border: 1px solid #e5e7eb;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ai-target-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ai-config-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-bottom: 8px;
+  border-bottom: 1px dashed #e5e7eb;
+}
+
+.divider-dot {
+  width: 1px;
+  height: 14px;
+  background: #d1d5db;
+  margin: 0 4px;
+}
+
+.control-label {
+  font-size: 13px;
+  color: #4b5563;
+}
+
+.ai-extra-row {
+  display: flex;
+  gap: 10px;
+}
+
+.ai-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.muted {
+  color: #6b7280;
+  font-size: 12.5px;
+}
+
+.expand-detail {
+  padding: 8px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12.5px;
+  background: #f9fafb;
+}
+
+.drawer-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+}
+</style>

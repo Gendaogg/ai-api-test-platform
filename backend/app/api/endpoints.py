@@ -1,0 +1,283 @@
+import httpx
+from fastapi import APIRouter, Body, Depends, HTTPException, Response, status
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.core.database import get_db
+from app.models.endpoint import ApiEndpoint
+from app.models.project import Project
+from app.schemas.ai import AIConfigRead, AIGenerateCasesRequest, AIGenerateCasesResponse
+from app.schemas.endpoint import (
+    EndpointCreate,
+    EndpointRead,
+    EndpointUpdate,
+    SwaggerImportRequest,
+    SwaggerImportResponse,
+)
+from app.schemas.test_case import TestCaseCreate
+from app.services.ai_service import (
+    AIConfigError,
+    AIServiceError,
+    generate_test_cases,
+    get_safe_ai_config,
+)
+from app.services.swagger_parser import parse_openapi_spec
+
+router = APIRouter(tags=["Endpoints"])
+
+
+def _ensure_project_exists(project_id: int, db: Session) -> None:
+    if not db.get(Project, project_id):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Project {project_id} not found",
+        )
+
+
+@router.get(
+    "/api/projects/{project_id}/endpoints",
+    response_model=list[EndpointRead],
+    summary="获取项目下的接口列表",
+)
+def list_endpoints(
+    project_id: int,
+    db: Session = Depends(get_db),
+) -> list[ApiEndpoint]:
+    _ensure_project_exists(project_id, db)
+    stmt = (
+        select(ApiEndpoint)
+        .where(ApiEndpoint.project_id == project_id)
+        .order_by(ApiEndpoint.id.asc())
+    )
+    return list(db.execute(stmt).scalars().all())
+
+
+@router.post(
+    "/api/projects/{project_id}/endpoints",
+    response_model=EndpointRead,
+    status_code=status.HTTP_201_CREATED,
+    summary="手动创建接口定义",
+)
+def create_endpoint(
+    project_id: int,
+    payload: EndpointCreate,
+    db: Session = Depends(get_db),
+) -> ApiEndpoint:
+    _ensure_project_exists(project_id, db)
+    endpoint = ApiEndpoint(project_id=project_id, **payload.model_dump())
+    db.add(endpoint)
+    db.commit()
+    db.refresh(endpoint)
+    return endpoint
+
+
+@router.post(
+    "/api/projects/{project_id}/endpoints/import-swagger",
+    response_model=SwaggerImportResponse,
+    summary="解析 OpenAPI 3.0 / Swagger 2.0 JSON 并批量导入接口",
+)
+def import_swagger_endpoints(
+    project_id: int,
+    payload: SwaggerImportRequest,
+    db: Session = Depends(get_db),
+) -> SwaggerImportResponse:
+    _ensure_project_exists(project_id, db)
+
+    spec_data = payload.spec
+    if spec_data is None and payload.spec_url:
+        try:
+            resp = httpx.get(payload.spec_url, timeout=10.0)
+            resp.raise_for_status()
+            spec_data = resp.json()
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Failed to fetch OpenAPI JSON from '{payload.spec_url}': {exc}",
+            ) from exc
+
+    try:
+        parsed_endpoints = parse_openapi_spec(
+            spec_data or {},
+            path_prefix=payload.path_prefix,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+    # 一次性查出项目下已有接口，按 (method, path) 做幂等去重
+    existing_rows = db.execute(
+        select(ApiEndpoint).where(ApiEndpoint.project_id == project_id)
+    ).scalars().all()
+    existing_map = {(ep.method.upper(), ep.path): ep for ep in existing_rows}
+
+    created_count = 0
+    updated_count = 0
+    skipped_count = 0
+    affected: list[ApiEndpoint] = []
+
+    for item in parsed_endpoints:
+        key = (item.method, item.path)
+        existing = existing_map.get(key)
+        if existing:
+            if payload.overwrite:
+                existing.name = item.name
+                existing.headers_schema = item.headers_schema
+                existing.params_schema = item.params_schema
+                existing.body_schema = item.body_schema
+                existing.description = item.description
+                updated_count += 1
+                affected.append(existing)
+            else:
+                skipped_count += 1
+            continue
+
+        new_ep = ApiEndpoint(
+            project_id=project_id,
+            name=item.name,
+            method=item.method,
+            path=item.path,
+            headers_schema=item.headers_schema,
+            params_schema=item.params_schema,
+            body_schema=item.body_schema,
+            description=item.description,
+        )
+        db.add(new_ep)
+        existing_map[key] = new_ep
+        created_count += 1
+        affected.append(new_ep)
+
+    db.commit()
+    for ep in affected:
+        db.refresh(ep)
+
+    return SwaggerImportResponse(
+        created_count=created_count,
+        updated_count=updated_count,
+        skipped_count=skipped_count,
+        endpoints=[EndpointRead.model_validate(ep) for ep in affected],
+    )
+
+
+@router.get(
+    "/api/endpoints/{endpoint_id}",
+    response_model=EndpointRead,
+    summary="获取接口详情",
+)
+def get_endpoint(endpoint_id: int, db: Session = Depends(get_db)) -> ApiEndpoint:
+    endpoint = db.get(ApiEndpoint, endpoint_id)
+    if not endpoint:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Endpoint not found")
+    return endpoint
+
+
+@router.put(
+    "/api/endpoints/{endpoint_id}",
+    response_model=EndpointRead,
+    summary="更新接口定义",
+)
+def update_endpoint(
+    endpoint_id: int,
+    payload: EndpointUpdate,
+    db: Session = Depends(get_db),
+) -> ApiEndpoint:
+    endpoint = db.get(ApiEndpoint, endpoint_id)
+    if not endpoint:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Endpoint not found")
+
+    for field, value in payload.model_dump(exclude_unset=True).items():
+        setattr(endpoint, field, value)
+
+    db.commit()
+    db.refresh(endpoint)
+    return endpoint
+
+
+@router.delete(
+    "/api/endpoints/{endpoint_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="删除接口定义",
+)
+def delete_endpoint(endpoint_id: int, db: Session = Depends(get_db)) -> Response:
+    endpoint = db.get(ApiEndpoint, endpoint_id)
+    if not endpoint:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Endpoint not found")
+
+    db.delete(endpoint)
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.get(
+    "/api/ai/config",
+    response_model=AIConfigRead,
+    tags=["AI"],
+    summary="查看当前生效的大模型接入点、默认模型与脱敏 Key 状态",
+)
+def read_ai_config() -> AIConfigRead:
+    return AIConfigRead(**get_safe_ai_config())
+
+
+@router.post(
+    "/api/endpoints/{endpoint_id}/ai-generate-cases",
+    response_model=AIGenerateCasesResponse,
+    summary="AI 智能生成结构化预览用例（不直接落库，供人工勾选后批量保存）",
+)
+def ai_generate_cases_for_endpoint(
+    endpoint_id: int,
+    payload: AIGenerateCasesRequest | None = Body(default=None),
+    db: Session = Depends(get_db),
+) -> AIGenerateCasesResponse:
+    endpoint = db.get(ApiEndpoint, endpoint_id)
+    if not endpoint:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Endpoint not found")
+
+    req = payload or AIGenerateCasesRequest()
+    endpoint_info = {
+        "name": endpoint.name,
+        "method": endpoint.method,
+        "path": endpoint.path,
+        "headers_schema": endpoint.headers_schema,
+        "params_schema": endpoint.params_schema,
+        "body_schema": endpoint.body_schema,
+        "description": endpoint.description,
+    }
+
+    try:
+        validated_list, attempts, model_name = generate_test_cases(
+            endpoint_info=endpoint_info,
+            count=req.count,
+            extra_requirement=req.extra_requirement,
+            model=req.model.strip() if req.model else None,
+        )
+    except AIConfigError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except AIServiceError as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+    # 仅组装预览对象（附带 project_id / endpoint_id / is_ai_generated=True），严禁直接入库
+    preview_cases = [
+        TestCaseCreate(
+            project_id=endpoint.project_id,
+            endpoint_id=endpoint.id,
+            name=item.name,
+            category=item.category,
+            order_index=item.order_index,
+            request_headers=item.request_headers,
+            request_params=item.request_params,
+            request_body=item.request_body,
+            extractors=item.extractors,
+            assertions=item.assertions,
+            is_ai_generated=True,
+        )
+        for item in validated_list.cases
+    ]
+
+    return AIGenerateCasesResponse(
+        endpoint_id=endpoint.id,
+        project_id=endpoint.project_id,
+        model=model_name,
+        attempts=attempts,
+        cases=preview_cases,
+    )

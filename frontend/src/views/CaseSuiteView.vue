@@ -1,0 +1,617 @@
+<template>
+  <el-card shadow="never" class="page-card">
+    <template #header>
+      <div class="toolbar">
+        <div class="toolbar-left">
+          <el-input
+            v-model="keyword"
+            placeholder="搜索用例名称或路径"
+            clearable
+            :prefix-icon="Search"
+            style="width: 220px"
+          />
+          <el-select
+            v-model="filterCategory"
+            placeholder="全部分类"
+            clearable
+            style="width: 120px"
+            @change="fetchCases"
+          >
+            <el-option label="正向功能" value="functional" />
+            <el-option label="边界异常" value="boundary" />
+            <el-option label="安全合规" value="security" />
+          </el-select>
+          <el-select
+            v-model="selectedEnvId"
+            placeholder="选择执行环境"
+            style="width: 200px"
+            :disabled="!envs.length"
+          >
+            <el-option
+              v-for="env in envs"
+              :key="env.id"
+              :label="`${env.name} (${env.base_url})`"
+              :value="env.id"
+            />
+          </el-select>
+        </div>
+
+        <div class="toolbar-right">
+          <el-button
+            :icon="Plus"
+            :disabled="!projectState.currentProjectId"
+            @click="openCaseDrawer()"
+          >
+            新增用例
+          </el-button>
+          <el-button
+            :icon="VideoPlay"
+            :loading="running"
+            :disabled="!selectedCaseIds.length || !selectedEnvId"
+            @click="runCases(false)"
+          >
+            运行选中 ({{ selectedCaseIds.length }})
+          </el-button>
+          <el-button
+            type="primary"
+            :icon="VideoPlay"
+            :loading="running"
+            :disabled="!cases.length || !selectedEnvId"
+            @click="runCases(true)"
+          >
+            运行全部 ({{ cases.length }})
+          </el-button>
+        </div>
+      </div>
+    </template>
+
+    <el-empty v-if="!projectState.currentProjectId" description="请先在顶部选择或创建一个项目" />
+
+    <template v-else>
+      <el-table
+        ref="caseTableRef"
+        :data="pagedCases"
+        row-key="id"
+        v-loading="loading"
+        border
+        stripe
+        empty-text="暂无用例，可去「接口管理」生成或点击右上角手动新增"
+        @selection-change="handleSelectionChange"
+      >
+        <el-table-column type="selection" width="46" :reserve-selection="true" />
+        <el-table-column prop="order_index" label="顺序" width="70" align="center" />
+        <el-table-column label="用例名称" min-width="210" show-overflow-tooltip>
+          <template #default="{ row }">
+            <span>{{ row.name }}</span>
+            <el-tag
+              v-if="row.is_ai_generated"
+              type="info"
+              effect="plain"
+              size="small"
+              style="margin-left: 6px"
+            >
+              AI
+            </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="关联接口" min-width="230" show-overflow-tooltip>
+          <template #default="{ row }">
+            <template v-if="endpointMap[row.endpoint_id]">
+              <el-tag
+                :type="methodTagType(endpointMap[row.endpoint_id].method)"
+                size="small"
+                effect="light"
+                style="margin-right: 6px"
+              >
+                {{ endpointMap[row.endpoint_id].method }}
+              </el-tag>
+              <span class="mono-text">{{ endpointMap[row.endpoint_id].path }}</span>
+            </template>
+            <span v-else class="muted">接口 #{{ row.endpoint_id }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column prop="category" label="分类" width="98" align="center">
+          <template #default="{ row }">
+            <el-tag :type="categoryTagType(row.category)" effect="plain" size="small">
+              {{ categoryLabel(row.category) }}
+            </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="规则配置" width="126" align="center">
+          <template #default="{ row }">
+            <span class="rule-count">
+              {{ (row.extractors || []).length }} 提取 / {{ (row.assertions || []).length }} 断言
+            </span>
+          </template>
+        </el-table-column>
+        <el-table-column label="操作" width="118" align="right" fixed="right">
+          <template #default="{ row }">
+            <el-button type="primary" link size="small" @click="openCaseDrawer(row)">编辑</el-button>
+            <el-popconfirm title="确认删除该测试用例？" @confirm="deleteCase(row.id)">
+              <template #reference>
+                <el-button type="danger" link size="small">删除</el-button>
+              </template>
+            </el-popconfirm>
+          </template>
+        </el-table-column>
+      </el-table>
+
+      <div class="pagination-bar">
+        <el-pagination
+          v-model:current-page="currentPage"
+          v-model:page-size="pageSize"
+          :total="filteredCases.length"
+          :page-sizes="[10, 20, 50]"
+          layout="total, sizes, prev, pager, next"
+          background
+        />
+      </div>
+    </template>
+
+    <!-- 用例新增 / 编辑抽屉 -->
+    <el-drawer
+      v-model="drawerVisible"
+      :title="editingCaseId ? '编辑测试用例' : '新增测试用例'"
+      size="62%"
+      destroy-on-close
+    >
+      <el-form :model="caseForm" label-width="96px">
+        <el-row :gutter="14">
+          <el-col :span="14">
+            <el-form-item label="关联接口" required>
+              <el-select v-model="caseForm.endpoint_id" placeholder="请选择接口" style="width: 100%">
+                <el-option
+                  v-for="ep in endpoints"
+                  :key="ep.id"
+                  :label="`[${ep.method}] ${ep.path} (${ep.name})`"
+                  :value="ep.id"
+                />
+              </el-select>
+            </el-form-item>
+          </el-col>
+          <el-col :span="10">
+            <el-form-item label="执行顺序">
+              <el-input-number v-model="caseForm.order_index" :min="0" style="width: 100%" />
+            </el-form-item>
+          </el-col>
+        </el-row>
+
+        <el-row :gutter="14">
+          <el-col :span="14">
+            <el-form-item label="用例名称" required>
+              <el-input v-model="caseForm.name" placeholder="例如：登录并提取 Token" />
+            </el-form-item>
+          </el-col>
+          <el-col :span="10">
+            <el-form-item label="用例分类">
+              <el-select v-model="caseForm.category" style="width: 100%">
+                <el-option label="正向功能 (functional)" value="functional" />
+                <el-option label="边界异常 (boundary)" value="boundary" />
+                <el-option label="安全合规 (security)" value="security" />
+              </el-select>
+            </el-form-item>
+          </el-col>
+        </el-row>
+
+        <el-divider content-position="left">
+          请求参数（支持 <span v-pre>{{token}}</span> 变量占位符）
+        </el-divider>
+
+        <el-form-item label="Headers">
+          <el-input v-model="caseForm.headersText" type="textarea" :rows="2" />
+        </el-form-item>
+        <el-form-item label="Query Params">
+          <el-input v-model="caseForm.paramsText" type="textarea" :rows="2" />
+        </el-form-item>
+        <el-form-item label="JSON Body">
+          <el-input v-model="caseForm.bodyText" type="textarea" :rows="4" />
+        </el-form-item>
+
+        <el-divider content-position="left">变量提取规则（供下游用例使用）</el-divider>
+
+        <div class="rule-section">
+          <div v-for="(ext, idx) in caseForm.extractors" :key="idx" class="rule-row">
+            <el-input v-model="ext.var_name" placeholder="变量名，如 token" style="width: 150px" />
+            <el-select v-model="ext.source" style="width: 135px">
+              <el-option label="body (JSONPath)" value="body" />
+              <el-option label="header" value="header" />
+              <el-option label="status_code" value="status_code" />
+            </el-select>
+            <el-input
+              v-model="ext.expression"
+              placeholder="如 $.data.access_token 或 X-Trace-Id"
+              :disabled="ext.source === 'status_code'"
+            />
+            <el-button type="danger" plain @click="caseForm.extractors.splice(idx, 1)">
+              移除
+            </el-button>
+          </div>
+          <div>
+            <el-button plain size="small" :icon="Plus" @click="addExtractor">
+              添加提取规则
+            </el-button>
+          </div>
+        </div>
+
+        <el-divider content-position="left">多维度断言规则</el-divider>
+
+        <div class="rule-section">
+          <div v-for="(rule, idx) in caseForm.assertions" :key="idx" class="rule-row">
+            <el-select v-model="rule.type" style="width: 135px">
+              <el-option label="status_code" value="status_code" />
+              <el-option label="jsonpath" value="jsonpath" />
+              <el-option label="response_time" value="response_time" />
+            </el-select>
+            <el-input
+              v-model="rule.expression"
+              placeholder="JSONPath（如 $.code）"
+              :disabled="rule.type !== 'jsonpath'"
+              style="width: 185px"
+            />
+            <el-select v-model="rule.operator" style="width: 105px">
+              <el-option label="eq (==)" value="eq" />
+              <el-option label="neq (!=)" value="neq" />
+              <el-option label="contains" value="contains" />
+              <el-option label="exists" value="exists" />
+              <el-option label="lt (<)" value="lt" />
+              <el-option label="gt (>)" value="gt" />
+            </el-select>
+            <el-input
+              v-model="rule.expectedText"
+              placeholder="期望值（如 200 / 0 / true）"
+            />
+            <el-button type="danger" plain @click="caseForm.assertions.splice(idx, 1)">
+              移除
+            </el-button>
+          </div>
+          <div>
+            <el-button plain size="small" :icon="Plus" @click="addAssertion">
+              添加断言规则
+            </el-button>
+          </div>
+        </div>
+      </el-form>
+
+      <template #footer>
+        <div class="drawer-footer">
+          <el-button @click="drawerVisible = false">取消</el-button>
+          <el-button type="primary" :loading="saving" @click="saveCase">保存用例</el-button>
+        </div>
+      </template>
+    </el-drawer>
+  </el-card>
+</template>
+
+<script setup>
+import { computed, reactive, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
+import { Plus, Search, VideoPlay } from '@element-plus/icons-vue'
+import { ElMessage } from 'element-plus'
+import { casesApi, endpointsApi, envsApi, tasksApi } from '../api'
+import { projectState } from '../stores/projectState'
+
+const router = useRouter()
+
+const loading = ref(false)
+const saving = ref(false)
+const running = ref(false)
+
+const cases = ref([])
+const endpoints = ref([])
+const envs = ref([])
+const selectedEnvId = ref(null)
+const filterCategory = ref('')
+const keyword = ref('')
+const currentPage = ref(1)
+const pageSize = ref(10)
+const selectedCaseIds = ref([])
+const caseTableRef = ref(null)
+
+const drawerVisible = ref(false)
+const editingCaseId = ref(null)
+const caseForm = reactive({
+  endpoint_id: null,
+  name: '',
+  category: 'functional',
+  order_index: 0,
+  headersText: '{}',
+  paramsText: '{}',
+  bodyText: '{}',
+  extractors: [],
+  assertions: [],
+})
+
+const endpointMap = computed(() => {
+  const map = {}
+  for (const ep of endpoints.value) {
+    map[ep.id] = ep
+  }
+  return map
+})
+
+const filteredCases = computed(() => {
+  const kw = keyword.value.trim().toLowerCase()
+  if (!kw) return cases.value
+  return cases.value.filter((c) => {
+    const ep = endpointMap.value[c.endpoint_id]
+    return (
+      c.name.toLowerCase().includes(kw) ||
+      (ep && ep.path.toLowerCase().includes(kw))
+    )
+  })
+})
+
+const pagedCases = computed(() => {
+  const start = (currentPage.value - 1) * pageSize.value
+  return filteredCases.value.slice(start, start + pageSize.value)
+})
+
+watch(keyword, () => {
+  currentPage.value = 1
+})
+
+watch(
+  () => filteredCases.value.length,
+  (len) => {
+    const maxPage = Math.max(1, Math.ceil(len / pageSize.value))
+    if (currentPage.value > maxPage) currentPage.value = maxPage
+  }
+)
+
+function methodTagType(method) {
+  const map = { GET: 'success', POST: 'primary', PUT: 'warning', DELETE: 'danger', PATCH: 'info' }
+  return map[method] || 'info'
+}
+
+function categoryTagType(category) {
+  const map = { functional: 'success', boundary: 'warning', security: 'danger' }
+  return map[category] || 'info'
+}
+
+function categoryLabel(category) {
+  const map = { functional: '正向功能', boundary: '边界异常', security: '安全合规' }
+  return map[category] || category
+}
+
+async function fetchCases() {
+  currentPage.value = 1
+  if (caseTableRef.value) caseTableRef.value.clearSelection()
+  selectedCaseIds.value = []
+
+  if (!projectState.currentProjectId) {
+    cases.value = []
+    return
+  }
+  loading.value = true
+  try {
+    const params = {}
+    if (filterCategory.value) params.category = filterCategory.value
+    cases.value = await casesApi.list(projectState.currentProjectId, params)
+  } finally {
+    loading.value = false
+  }
+}
+
+async function fetchAllProjectData() {
+  const pid = projectState.currentProjectId
+  if (!pid) {
+    cases.value = []
+    endpoints.value = []
+    envs.value = []
+    selectedEnvId.value = null
+    return
+  }
+  const [epList, envList] = await Promise.all([endpointsApi.list(pid), envsApi.list(pid)])
+  endpoints.value = epList
+  envs.value = envList
+  if (!envList.some((e) => e.id === selectedEnvId.value)) {
+    selectedEnvId.value = envList.length > 0 ? envList[0].id : null
+  }
+  await fetchCases()
+}
+
+watch(() => projectState.currentProjectId, fetchAllProjectData, { immediate: true })
+
+function handleSelectionChange(rows) {
+  selectedCaseIds.value = rows.map((r) => r.id)
+}
+
+function parseExpectedValue(text, operator) {
+  const raw = String(text ?? '').trim()
+  if (raw === '') {
+    return operator === 'exists' ? true : ''
+  }
+  if (raw === 'true') return true
+  if (raw === 'false') return false
+  if (raw === 'null') return null
+  if (/^-?\d+(\.\d+)?$/.test(raw)) return Number(raw)
+  return raw
+}
+
+function openCaseDrawer(row = null) {
+  editingCaseId.value = row ? row.id : null
+  caseForm.endpoint_id = row ? row.endpoint_id : endpoints.value[0]?.id || null
+  caseForm.name = row ? row.name : ''
+  caseForm.category = row ? row.category : 'functional'
+  caseForm.order_index = row ? row.order_index : (cases.value.length + 1) * 10
+  caseForm.headersText = JSON.stringify(row?.request_headers || {}, null, 2)
+  caseForm.paramsText = JSON.stringify(row?.request_params || {}, null, 2)
+  caseForm.bodyText = JSON.stringify(row?.request_body || {}, null, 2)
+  caseForm.extractors = (row?.extractors || []).map((e) => ({
+    var_name: e.var_name || '',
+    source: e.source || 'body',
+    expression: e.expression || '',
+  }))
+  caseForm.assertions = (row?.assertions || []).map((a) => ({
+    type: a.type || 'status_code',
+    expression: a.expression || '',
+    operator: a.operator || 'eq',
+    expectedText: a.expected === undefined || a.expected === null ? '' : String(a.expected),
+  }))
+  if (!row && !caseForm.assertions.length) {
+    caseForm.assertions.push({
+      type: 'status_code',
+      expression: '',
+      operator: 'eq',
+      expectedText: '200',
+    })
+  }
+  drawerVisible.value = true
+}
+
+function addExtractor() {
+  caseForm.extractors.push({ var_name: '', source: 'body', expression: '' })
+}
+
+function addAssertion() {
+  caseForm.assertions.push({
+    type: 'jsonpath',
+    expression: '$.code',
+    operator: 'eq',
+    expectedText: '0',
+  })
+}
+
+function parseJsonObject(text, label) {
+  try {
+    const obj = JSON.parse(text || '{}')
+    if (typeof obj !== 'object' || obj === null || Array.isArray(obj)) {
+      ElMessage.warning(`${label} 必须是 JSON 对象`)
+      return null
+    }
+    return obj
+  } catch {
+    ElMessage.warning(`${label} JSON 格式不正确`)
+    return null
+  }
+}
+
+async function saveCase() {
+  if (!caseForm.endpoint_id || !caseForm.name.trim()) {
+    ElMessage.warning('请选择关联接口并填写用例名称')
+    return
+  }
+  const request_headers = parseJsonObject(caseForm.headersText, 'Headers')
+  const request_params = parseJsonObject(caseForm.paramsText, 'Query Params')
+  const request_body = parseJsonObject(caseForm.bodyText, 'JSON Body')
+  if (!request_headers || !request_params || !request_body) return
+
+  const extractors = caseForm.extractors
+    .filter((e) => e.var_name.trim())
+    .map((e) => ({
+      var_name: e.var_name.trim(),
+      source: e.source,
+      expression: e.source === 'status_code' ? '' : (e.expression || '').trim(),
+    }))
+
+  const assertions = caseForm.assertions.map((a) => ({
+    type: a.type,
+    operator: a.operator,
+    expression: a.type === 'jsonpath' ? (a.expression || '').trim() : null,
+    expected: parseExpectedValue(a.expectedText, a.operator),
+  }))
+
+  saving.value = true
+  try {
+    const payload = {
+      project_id: projectState.currentProjectId,
+      endpoint_id: caseForm.endpoint_id,
+      name: caseForm.name.trim(),
+      category: caseForm.category,
+      order_index: caseForm.order_index,
+      request_headers,
+      request_params,
+      request_body,
+      extractors,
+      assertions,
+    }
+    if (editingCaseId.value) {
+      await casesApi.update(editingCaseId.value, payload)
+      ElMessage.success('用例已更新')
+    } else {
+      await casesApi.create(payload)
+      ElMessage.success('用例已创建')
+    }
+    drawerVisible.value = false
+    await fetchCases()
+  } finally {
+    saving.value = false
+  }
+}
+
+async function deleteCase(caseId) {
+  await casesApi.remove(caseId)
+  ElMessage.success('用例已删除')
+  await fetchCases()
+}
+
+async function runCases(runAll) {
+  if (!selectedEnvId.value) {
+    ElMessage.warning('请先在「项目与环境」页面创建一个测试环境')
+    return
+  }
+  if (!runAll && !selectedCaseIds.value.length) {
+    ElMessage.warning('请先勾选要运行的测试用例，或点击「运行全部」')
+    return
+  }
+  running.value = true
+  try {
+    const res = await tasksApi.run({
+      project_id: projectState.currentProjectId,
+      env_id: selectedEnvId.value,
+      case_ids: runAll ? null : selectedCaseIds.value,
+    })
+    ElMessage.success(`任务 #${res.task_id} 已提交执行`)
+    router.push({ path: '/reports', query: { taskId: String(res.task_id) } })
+  } finally {
+    running.value = false
+  }
+}
+</script>
+
+<style scoped>
+.toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.toolbar-left,
+.toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.muted {
+  color: #9ca3af;
+  font-size: 12.5px;
+}
+
+.rule-count {
+  font-size: 12px;
+  color: #4b5563;
+}
+
+.rule-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0 8px 8px;
+}
+
+.rule-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.drawer-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+}
+</style>

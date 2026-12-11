@@ -1,0 +1,36 @@
+services:
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: ai-test-backend
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      # 默认使用挂载卷里的 SQLite 持久化（适配 2核2G 低配云服务器，<200MB 内存）
+      # 如需连外部 MySQL，在 .env 中设置 DOCKER_DATABASE_URL 即可覆盖
+      DATABASE_URL: ${DOCKER_DATABASE_URL:-sqlite:////app/data/test_platform.db}
+    volumes:
+      - ./data:/app/data
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: ai-test-frontend
+    restart: unless-stopped
+    ports:
+      # 默认通过 80 端口统一对外提供前后端服务；也可在 .env 里用 WEB_PORT=8080 调整
+      - "${WEB_PORT:-80}:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    mem_limit: 128m
