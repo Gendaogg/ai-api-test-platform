@@ -1,6 +1,7 @@
 import pytest
 
 from app.services.swagger_parser import (
+    extract_document_description,
     load_spec_from_text,
     parse_api_document,
     parse_openapi_spec,
@@ -239,3 +240,186 @@ def test_parse_postman_collection_v2_1_with_nested_folders() -> None:
     assert ep.body_schema == {"name": "Updated"}
     assert ep.headers_schema["X-Tenant"] == "farm"
     assert ep.headers_schema["Authorization"] == "Bearer {{token}}"
+
+
+def test_parse_rich_openapi_3_0_3_with_servers_cookie_auth_constraints_and_responses() -> None:
+    """验证完整 OpenAPI 3.0.3 解析：servers 前缀、cookie 鉴权、security:[] 免鉴权、字段约束与 responses 契约。"""
+    yaml_text = """
+openapi: 3.0.3
+info:
+  title: Farm Management API
+  version: 1.0.0
+  description: "农场管理系统服务端 API。认证基于服务端 session（登录后返回 Set-Cookie: JSESSIONID）。"
+servers:
+  - url: /api
+security:
+  - sessionAuth: []
+paths:
+  /auth/login:
+    post:
+      tags: [auth]
+      summary: 登录
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RequestAuthLogin'
+      responses:
+        '200':
+          description: 登录成功，通过 Set-Cookie 返回 session
+          headers:
+            Set-Cookie:
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResponseUser'
+        '401':
+          description: 邮箱或密码错误
+  /auth/logout:
+    post:
+      tags: [auth]
+      summary: 登出
+      responses:
+        '204': { description: 已登出 }
+  /user:
+    post:
+      tags: [user]
+      summary: 创建用户
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RequestCreateUser'
+      responses:
+        '201':
+          description: 创建成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResponseUser'
+        '409': { description: 邮箱已存在 }
+        '400': { description: 参数校验失败 }
+  /user/list:
+    get:
+      tags: [user]
+      summary: 按组织 ID 查询用户列表
+      parameters:
+        - name: oid
+          in: query
+          required: true
+          description: 组织 ID，必须 16 位
+          schema: { type: string, minLength: 16, maxLength: 16 }
+      responses:
+        '200':
+          description: 用户列表
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ResponseUser'
+        '400': { description: oid 不是 16 位 }
+  /organization/{oid}:
+    delete:
+      tags: [organization]
+      summary: 删除组织
+      parameters:
+        - name: oid
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '204': { description: 已删除 }
+components:
+  securitySchemes:
+    sessionAuth:
+      type: apiKey
+      in: cookie
+      name: JSESSIONID
+  schemas:
+    UserRole:
+      type: string
+      enum: [ROOT, ADMIN, COLLECTOR, USER]
+    RequestAuthLogin:
+      type: object
+      required: [email, password]
+      properties:
+        email: { type: string, format: email }
+        password: { type: string, minLength: 3, maxLength: 30 }
+    RequestCreateUser:
+      type: object
+      required: [organizationId, email, password, name]
+      properties:
+        organizationId: { type: string, minLength: 16, maxLength: 16 }
+        email: { type: string, format: email }
+        password: { type: string, minLength: 3, maxLength: 30 }
+        name: { type: string, minLength: 3, maxLength: 30 }
+        role: { $ref: '#/components/schemas/UserRole' }
+    ResponseUser:
+      type: object
+      properties:
+        id: { type: string }
+        organizationId: { type: string }
+        email: { type: string, format: email }
+        role: { $ref: '#/components/schemas/UserRole' }
+"""
+    spec = load_spec_from_text(yaml_text)
+    assert "JSESSIONID" in (extract_document_description(spec) or "")
+
+    endpoints, fmt = parse_api_document(
+        spec,
+        convert_path_params=True,
+        include_server_base_path=True,
+    )
+    assert fmt == "openapi"
+    by_key = {(ep.method, ep.path): ep for ep in endpoints}
+
+    # 1. servers 前缀 /api 自动拼接 + {oid} 自动转为 {{oid}}
+    assert ("POST", "/api/auth/login") in by_key
+    assert ("POST", "/api/auth/logout") in by_key
+    assert ("POST", "/api/user") in by_key
+    assert ("GET", "/api/user/list") in by_key
+    assert ("DELETE", "/api/organization/{{oid}}") in by_key
+
+    # 2. security: [] 免鉴权 vs 全局 sessionAuth(cookie: JSESSIONID) 自动补 Cookie 头
+    login_ep = by_key[("POST", "/api/auth/login")]
+    logout_ep = by_key[("POST", "/api/auth/logout")]
+    create_user_ep = by_key[("POST", "/api/user")]
+    list_user_ep = by_key[("GET", "/api/user/list")]
+    del_org_ep = by_key[("DELETE", "/api/organization/{{oid}}")]
+
+    assert login_ep.headers_schema == {}
+    assert create_user_ep.headers_schema == {}
+    assert logout_ep.headers_schema == {"Cookie": "JSESSIONID={{session_id}}"}
+    assert list_user_ep.headers_schema == {"Cookie": "JSESSIONID={{session_id}}"}
+    assert del_org_ep.headers_schema == {"Cookie": "JSESSIONID={{session_id}}"}
+
+    # 3. 智能合规示例值：email 为合法邮箱、oid 为 16 位字符串
+    assert login_ep.body_schema["email"] == "user@example.com"
+    assert len(create_user_ep.body_schema["organizationId"]) == 16
+    assert len(list_user_ep.params_schema["oid"]) == 16
+
+    # 4. 完整约束与预期响应契约已写入 description 供 AI 使用
+    assert create_user_ep.description is not None
+    assert "HTTP 201" in create_user_ep.description
+    assert "HTTP 409" in create_user_ep.description
+    assert "HTTP 400" in create_user_ep.description
+    assert "长度 16~16" in create_user_ep.description
+    assert "ROOT/ADMIN/COLLECTOR/USER" in create_user_ep.description
+    assert '"organizationId"' in create_user_ep.description
+
+    assert logout_ep.description is not None
+    assert "HTTP 204" in logout_ep.description
+    assert "Cookie (JSESSIONID)" in logout_ep.description
+
+    assert login_ep.description is not None
+    assert "Set-Cookie" in login_ep.description
+    assert "免鉴权" in login_ep.description
+
+    assert list_user_ep.description is not None
+    assert "组织 ID，必须 16 位" in list_user_ep.description

@@ -29,7 +29,11 @@ from app.services.ai_service import (
     get_safe_ai_config,
     probe_endpoint_sample,
 )
-from app.services.swagger_parser import load_spec_from_text, parse_api_document
+from app.services.swagger_parser import (
+    extract_document_description,
+    load_spec_from_text,
+    parse_api_document,
+)
 
 router = APIRouter(tags=["Endpoints"])
 
@@ -116,12 +120,22 @@ def import_swagger_endpoints(
             spec_data or {},
             path_prefix=payload.path_prefix,
             convert_path_params=payload.convert_path_params,
+            include_server_base_path=payload.include_server_base_path,
         )
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
         ) from exc
+
+    # 若文档带全局说明且当前项目描述为空，自动回填为项目级 AI 规范
+    project_description_synced = False
+    if payload.sync_project_description:
+        doc_desc = extract_document_description(spec_data or {})
+        project = db.get(Project, project_id)
+        if doc_desc and project and not (project.description or "").strip():
+            project.description = doc_desc
+            project_description_synced = True
 
     # 一次性查出项目下已有接口，按 (method, path) 做幂等去重
     existing_rows = db.execute(
@@ -171,6 +185,7 @@ def import_swagger_endpoints(
 
     return SwaggerImportResponse(
         detected_format=detected_format,
+        project_description_synced=project_description_synced,
         created_count=created_count,
         updated_count=updated_count,
         skipped_count=skipped_count,

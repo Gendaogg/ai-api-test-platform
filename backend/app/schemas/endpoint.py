@@ -78,6 +78,14 @@ class SwaggerImportRequest(BaseModel):
         default=True,
         description="自动将路径中的单大括号 {id} 或 :id 转为引擎变量占位符 {{id}}",
     )
+    include_server_base_path: bool = Field(
+        default=True,
+        description="自动拼接文档 servers[0].url 或 basePath 基础路径前缀（如 /api）",
+    )
+    sync_project_description: bool = Field(
+        default=True,
+        description="若文档含 info.description 且当前项目描述为空，自动回填为项目级 AI 规范",
+    )
 
     @model_validator(mode="after")
     def check_spec_or_url(self) -> "SwaggerImportRequest":
@@ -88,6 +96,7 @@ class SwaggerImportRequest(BaseModel):
 
 class SwaggerImportResponse(BaseModel):
     detected_format: str = "openapi"
+    project_description_synced: bool = False
     created_count: int
     updated_count: int
     skipped_count: int

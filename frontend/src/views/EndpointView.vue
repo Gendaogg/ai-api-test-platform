@@ -17,6 +17,13 @@
 
         <div class="toolbar-right">
           <el-button
+            :icon="MagicStick"
+            :disabled="!selectedEndpoints.length"
+            @click="openBatchAiDrawer"
+          >
+            批量 AI 生成 ({{ selectedEndpoints.length }})
+          </el-button>
+          <el-button
             :icon="Upload"
             :disabled="!projectState.currentProjectId"
             @click="openSwaggerDialog"
@@ -39,12 +46,16 @@
 
     <template v-else>
       <el-table
+        ref="endpointTableRef"
         :data="pagedEndpoints"
+        row-key="id"
         v-loading="loading"
         border
         stripe
-        empty-text="暂无接口，可点击右上角导入 Swagger 文档或手动新增"
+        empty-text="暂无接口，可点击右上角导入文档或手动新增"
+        @selection-change="handleEndpointSelectionChange"
       >
+        <el-table-column type="selection" width="46" :reserve-selection="true" />
         <el-table-column prop="id" label="ID" width="64" align="center" />
         <el-table-column prop="method" label="方法" width="90" align="center">
           <template #default="{ row }">
@@ -121,8 +132,8 @@
           <el-input
             v-model="epForm.description"
             type="textarea"
-            :rows="2"
-            placeholder="供 AI 生成测试用例参考"
+            :rows="6"
+            placeholder="供 AI 生成测试用例参考（导入 OpenAPI 时会自动提取参数约束与预期响应契约）"
           />
         </el-form-item>
         <el-form-item label="Headers JSON">
@@ -208,6 +219,14 @@
             placeholder="可选，如 /api/mock-target（留空导入全部接口）"
           />
         </el-form-item>
+        <el-form-item label="拼接文档前缀">
+          <el-switch
+            v-model="swaggerForm.include_server_base_path"
+            active-text="开启"
+            inactive-text="忽略"
+          />
+          <span class="switch-hint">自动拼接 OpenAPI servers / basePath 前缀（如 /api）</span>
+        </el-form-item>
         <el-form-item label="路径参数转换">
           <el-switch
             v-model="swaggerForm.convert_path_params"
@@ -278,7 +297,7 @@
             </el-select>
             <span class="divider-dot" />
             <span class="control-label">生成条数</span>
-            <el-input-number v-model="aiForm.count" :min="5" :max="8" size="small" />
+            <el-input-number v-model="aiForm.count" :min="3" :max="8" size="small" />
           </div>
 
           <!-- 可选白盒试跑区：用户先手动试跑 1 次确认拿到正常响应，再喂给 AI -->
@@ -503,6 +522,227 @@
         </div>
       </template>
     </el-drawer>
+
+    <!-- 批量 AI 生成测试用例抽屉（受控并发 2 + 进度条 + 分组预览勾选） -->
+    <el-drawer
+      v-model="batchAiDrawerVisible"
+      :title="`批量 AI 生成测试用例（已选 ${batchItems.length} 个接口）`"
+      size="72%"
+      :close-on-click-modal="!batchRunning"
+    >
+      <div class="ai-drawer-body">
+        <div class="ai-controls">
+          <div v-if="aiConfig" class="ai-config-bar">
+            <span class="control-label">当前接入点</span>
+            <span class="mono-text">{{ aiConfig.base_url }}</span>
+            <el-tag
+              :type="aiConfig.api_key_configured ? 'success' : 'danger'"
+              effect="plain"
+              size="small"
+            >
+              Key: {{ aiConfig.api_key_masked }}
+            </el-tag>
+            <span class="muted">受控并发度：2（防止限流与网关超时，仅预览不直接入库）</span>
+          </div>
+
+          <div class="ai-target-line">
+            <span class="control-label">模型</span>
+            <el-select
+              v-model="batchForm.model"
+              filterable
+              allow-create
+              default-first-option
+              placeholder="选择或输入模型 ID"
+              size="small"
+              style="width: 210px"
+              :disabled="batchRunning"
+            >
+              <el-option
+                v-for="m in aiConfig?.available_models || []"
+                :key="m"
+                :label="m"
+                :value="m"
+              />
+            </el-select>
+            <span class="divider-dot" />
+            <span class="control-label">每接口条数</span>
+            <el-input-number
+              v-model="batchForm.count"
+              :min="3"
+              :max="8"
+              size="small"
+              :disabled="batchRunning"
+            />
+            <span class="muted">
+              预计约 {{ batchItems.length * batchForm.count }} 条（含正向 / 边界 / 安全）
+            </span>
+          </div>
+
+          <div class="ai-extra-row">
+            <el-input
+              v-model="batchForm.extra_requirement"
+              :disabled="batchRunning"
+              placeholder="可选：本批统一补充要求（如鉴权 Cookie 名称、测试账号、通用状态码规则等）"
+            />
+            <el-button
+              v-if="!batchRunning"
+              type="primary"
+              :icon="MagicStick"
+              :disabled="!batchItems.length"
+              @click="startBatchAiGenerate"
+            >
+              {{ batchCompletedCount > 0 ? '继续 / 补跑未完成项' : '开始批量生成' }}
+            </el-button>
+            <el-button
+              v-else
+              type="danger"
+              plain
+              @click="stopBatchAiGenerate"
+            >
+              停止继续
+            </el-button>
+          </div>
+
+          <div v-if="batchRunning || batchCompletedCount > 0" class="batch-progress-bar">
+            <el-progress
+              :percentage="batchProgressPercent"
+              :status="batchFailedCount > 0 && !batchRunning ? 'warning' : batchProgressPercent === 100 && batchFailedCount === 0 ? 'success' : undefined"
+              :stroke-width="8"
+              style="flex: 1"
+            />
+            <span class="muted">
+              已完成 {{ batchCompletedCount }}/{{ batchItems.length }}（成功 {{ batchSuccessCount }}，失败 {{ batchFailedCount }}）
+            </span>
+          </div>
+        </div>
+
+        <el-collapse v-model="batchExpandedIds" class="batch-collapse">
+          <el-collapse-item
+            v-for="item in batchItems"
+            :key="item.endpoint.id"
+            :name="item.endpoint.id"
+          >
+            <template #title>
+              <div class="batch-item-header">
+                <div class="batch-item-left">
+                  <el-tag :type="batchStatusTagType(item.status)" effect="light" size="small">
+                    {{ batchStatusLabel(item.status) }}
+                  </el-tag>
+                  <el-tag :type="methodTagType(item.endpoint.method)" effect="light" size="small">
+                    {{ item.endpoint.method }}
+                  </el-tag>
+                  <span class="mono-text">{{ item.endpoint.path }}</span>
+                  <span class="batch-ep-name">{{ item.endpoint.name }}</span>
+                </div>
+                <div class="batch-item-right">
+                  <span v-if="item.status === 'success'" class="muted">
+                    已选 {{ item.cases.filter((c) => c._selected).length }} / {{ item.cases.length }} 条
+                  </span>
+                  <el-button
+                    v-if="item.status === 'error' || item.status === 'cancelled'"
+                    type="primary"
+                    link
+                    size="small"
+                    :disabled="batchRunning"
+                    @click.stop="retrySingleBatchItem(item)"
+                  >
+                    重试
+                  </el-button>
+                </div>
+              </div>
+            </template>
+
+            <div class="batch-item-body">
+              <el-alert
+                v-if="item.status === 'error'"
+                type="error"
+                :closable="false"
+                show-icon
+                :title="`生成失败：${item.error}`"
+              />
+              <div v-else-if="item.status === 'running'" class="muted" style="padding: 8px 4px">
+                正在调用大模型生成并执行 Pydantic 结构化校验...
+              </div>
+              <div v-else-if="item.status === 'pending'" class="muted" style="padding: 8px 4px">
+                排队等待中...
+              </div>
+              <div v-else-if="item.status === 'cancelled'" class="muted" style="padding: 8px 4px">
+                已中止，可点击右侧「重试」单独生成。
+              </div>
+
+              <el-table
+                v-else-if="item.cases.length"
+                :data="item.cases"
+                border
+                stripe
+                size="small"
+              >
+                <el-table-column width="48" align="center">
+                  <template #header>
+                    <el-checkbox
+                      :model-value="item.cases.every((c) => c._selected)"
+                      :indeterminate="item.cases.some((c) => c._selected) && !item.cases.every((c) => c._selected)"
+                      @change="(val) => toggleGroupCases(item, val)"
+                    />
+                  </template>
+                  <template #default="{ row }">
+                    <el-checkbox v-model="row._selected" />
+                  </template>
+                </el-table-column>
+                <el-table-column type="expand">
+                  <template #default="{ row }">
+                    <div class="expand-detail">
+                      <div><strong>Headers：</strong><span class="mono-text">{{ JSON.stringify(row.request_headers) }}</span></div>
+                      <div><strong>Params：</strong><span class="mono-text">{{ JSON.stringify(row.request_params) }}</span></div>
+                      <div><strong>Body：</strong><span class="mono-text">{{ JSON.stringify(row.request_body) }}</span></div>
+                      <div><strong>提取规则：</strong><span class="mono-text">{{ JSON.stringify(row.extractors) }}</span></div>
+                      <div><strong>断言规则：</strong><span class="mono-text">{{ JSON.stringify(row.assertions) }}</span></div>
+                    </div>
+                  </template>
+                </el-table-column>
+                <el-table-column prop="category" label="分类" width="92" align="center">
+                  <template #default="{ row }">
+                    <el-tag :type="categoryTagType(row.category)" effect="plain" size="small">
+                      {{ categoryLabel(row.category) }}
+                    </el-tag>
+                  </template>
+                </el-table-column>
+                <el-table-column label="用例名称" min-width="210">
+                  <template #default="{ row }">
+                    <el-input v-model="row.name" size="small" />
+                  </template>
+                </el-table-column>
+                <el-table-column label="顺序" width="102" align="center">
+                  <template #default="{ row }">
+                    <el-input-number v-model="row.order_index" :min="0" size="small" style="width: 84px" />
+                  </template>
+                </el-table-column>
+                <el-table-column label="断言数" width="68" align="center">
+                  <template #default="{ row }">{{ row.assertions?.length || 0 }}</template>
+                </el-table-column>
+              </el-table>
+            </div>
+          </el-collapse-item>
+        </el-collapse>
+      </div>
+
+      <template #footer>
+        <div class="drawer-footer">
+          <span class="muted" style="margin-right: auto">
+            共勾选 {{ totalBatchSelectedCases.length }} 条用例等待入库
+          </span>
+          <el-button :disabled="batchRunning" @click="batchAiDrawerVisible = false">关闭</el-button>
+          <el-button
+            type="primary"
+            :disabled="!totalBatchSelectedCases.length || batchRunning"
+            :loading="batchSaving"
+            @click="saveSelectedBatchCases"
+          >
+            批量保存已勾选的 {{ totalBatchSelectedCases.length }} 条用例
+          </el-button>
+        </div>
+      </template>
+    </el-drawer>
   </el-card>
 </template>
 
@@ -512,7 +752,7 @@ import { useRouter } from 'vue-router'
 import { MagicStick, Plus, Search, Upload, UploadFilled, VideoPlay } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import { aiApi, casesApi, endpointsApi, envsApi } from '../api'
-import { projectState } from '../stores/projectState'
+import { loadProjects, projectState } from '../stores/projectState'
 
 const router = useRouter()
 
@@ -548,6 +788,7 @@ const swaggerForm = reactive({
   path_prefix: '',
   overwrite: true,
   convert_path_params: true,
+  include_server_base_path: true,
 })
 
 const aiDrawerVisible = ref(false)
@@ -738,6 +979,8 @@ async function submitSwaggerImport() {
     path_prefix: swaggerForm.path_prefix.trim() || null,
     overwrite: swaggerForm.overwrite,
     convert_path_params: swaggerForm.convert_path_params,
+    include_server_base_path: swaggerForm.include_server_base_path,
+    sync_project_description: true,
   }
   if (swaggerTab.value === 'url') {
     if (!swaggerForm.spec_url.trim()) {
@@ -762,11 +1005,15 @@ async function submitSwaggerImport() {
   importing.value = true
   try {
     const res = await endpointsApi.importSwagger(projectState.currentProjectId, payload)
+    const syncNote = res.project_description_synced ? '（已自动同步文档全局说明到项目描述）' : ''
     ElMessage.success(
-      `[${String(res.detected_format || 'openapi').toUpperCase()}] 导入完成：新增 ${res.created_count} 条，更新 ${res.updated_count} 条，跳过 ${res.skipped_count} 条`
+      `[${String(res.detected_format || 'openapi').toUpperCase()}] 导入完成：新增 ${res.created_count} 条，更新 ${res.updated_count} 条，跳过 ${res.skipped_count} 条${syncNote}`
     )
     swaggerDialogVisible.value = false
     await fetchEndpoints()
+    if (res.project_description_synced) {
+      await loadProjects()
+    }
   } finally {
     importing.value = false
   }
