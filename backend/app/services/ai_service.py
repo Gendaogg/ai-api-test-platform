@@ -12,6 +12,12 @@ from app.core.config import settings
 from app.engine.context import RuntimeContext
 from app.engine.executor import METHODS_WITHOUT_EMPTY_BODY, _build_url
 from app.engine.extractor import parse_cookies_from_headers
+from app.engine.sanitizer import (
+    sanitize_data,
+    sanitize_log_for_ai,
+    sanitize_text_secrets,
+    sanitize_url,
+)
 from app.schemas.ai import AIGeneratedCaseList
 
 logger = logging.getLogger(__name__)
@@ -202,11 +208,11 @@ def probe_endpoint_sample(
                     json=send_json,
                 )
     except Exception as exc:
-        logger.warning("Live probe request failed for %s %s: %s", method, url, exc)
+        logger.warning("Live probe request failed for %s %s: %s", method, sanitize_url(url), exc)
         return {
             "ok": False,
-            "request_url": url,
-            "error": f"{type(exc).__name__}: {exc}",
+            "request_url": sanitize_url(url) or url,
+            "error": sanitize_text_secrets(f"{type(exc).__name__}: {exc}") or f"{type(exc).__name__}: {exc}",
         }
 
     elapsed_ms = int((time.perf_counter() - start) * 1000)
@@ -221,22 +227,25 @@ def probe_endpoint_sample(
     try:
         parsed = response.json()
         body_is_json = True
-        serialized = json.dumps(parsed, ensure_ascii=False)
+        # 脱敏探针响应体中的真实 token/password 值，仅保留字段结构供 AI 生成精准断言
+        sanitized_parsed = sanitize_data(parsed)
+        serialized = json.dumps(sanitized_parsed, ensure_ascii=False)
         if len(serialized) <= MAX_PROBE_BODY_CHARS:
-            body_sample = parsed
+            body_sample = sanitized_parsed
         else:
             body_sample = serialized[:MAX_PROBE_BODY_CHARS] + "... [truncated]"
     except ValueError:
+        safe_raw = sanitize_text_secrets(raw_text) or ""
         body_sample = (
-            raw_text[:MAX_PROBE_BODY_CHARS] + "... [truncated]"
-            if len(raw_text) > MAX_PROBE_BODY_CHARS
-            else raw_text
+            safe_raw[:MAX_PROBE_BODY_CHARS] + "... [truncated]"
+            if len(safe_raw) > MAX_PROBE_BODY_CHARS
+            else safe_raw
         )
 
-    # 只把 Cookie 名称传给大模型（不暴露真实敏感 Session 值），同时标注是否带 Secure
+    # 只把 Cookie 名称传给大模型（不暴露真实敏感 Session 值）
     return {
         "ok": True,
-        "request_url": url,
+        "request_url": sanitize_url(url) or url,
         "status_code": response.status_code,
         "response_time_ms": elapsed_ms,
         "content_type": response.headers.get("content-type", ""),
@@ -377,7 +386,8 @@ def diagnose_failed_log(
     active_client = client if client is not None else _build_openai_client()
     model_name = model or settings.llm_model
 
-    safe_log = dict(log_context)
+    # 纵深防御：发给外部大模型前强制再次脱敏（兼容旧版本未脱敏落库的历史日志）
+    safe_log = sanitize_log_for_ai(log_context)
     safe_log["response_body"] = _truncate_for_prompt(safe_log.get("response_body"))
 
     payload: dict[str, Any] = {"execution_log": safe_log}

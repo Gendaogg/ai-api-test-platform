@@ -198,3 +198,58 @@ def run_execution_task(task_id: int, case_ids: list[int]) -> None:
             db.commit()
     finally:
         db.close()
+
+
+def recover_zombie_tasks(db: Session | None = None) -> int:
+    """服务启动自愈：将异常重启前遗留的 pending / running 僵尸任务标记为 failed。
+
+    若调用方未传入 Session，内部独立创建 SessionLocal() 并在 finally 中关闭。
+    """
+    own_session = db is None
+    session = SessionLocal() if own_session else db
+    assert session is not None
+    try:
+        zombies = list(
+            session.execute(
+                select(ExecutionTask).where(ExecutionTask.status.in_(["pending", "running"]))
+            )
+            .scalars()
+            .all()
+        )
+        if not zombies:
+            return 0
+
+        now = datetime.now()
+        for task in zombies:
+            # 按已落库的明细重新统计已跑完的通过/失败数，避免丢失重启前的部分进度
+            logs = list(
+                session.execute(
+                    select(ExecutionLog).where(ExecutionLog.task_id == task.id)
+                )
+                .scalars()
+                .all()
+            )
+            passed = sum(1 for item in logs if item.status == "passed")
+            failed = sum(1 for item in logs if item.status != "passed")
+            task.passed_count = passed
+            task.failed_count = failed
+            task.status = "failed"
+            task.finished_at = now
+            if task.duration_ms == 0 and task.created_at is not None:
+                elapsed = int((now - task.created_at).total_seconds() * 1000)
+                task.duration_ms = max(0, elapsed)
+
+        session.commit()
+        logger.warning(
+            "Recovered %s interrupted execution task(s) (marked as failed on startup): %s",
+            len(zombies),
+            [t.id for t in zombies],
+        )
+        return len(zombies)
+    except Exception:
+        session.rollback()
+        logger.exception("Failed to recover zombie execution tasks on startup")
+        raise
+    finally:
+        if own_session:
+            session.close()

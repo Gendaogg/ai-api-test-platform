@@ -13,12 +13,14 @@ from app.api.projects import router as projects_router
 from app.api.tasks import router as tasks_router
 from app.api.webhook import router as webhook_router
 from app.core.database import Base, engine
+from app.services.runner_service import recover_zombie_tasks
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    """应用生命周期：启动时自动创建尚未存在的数据库表。"""
+    """应用生命周期：启动时自动建表并自愈异常重启遗留的僵尸任务。"""
     Base.metadata.create_all(bind=engine)
+    recover_zombie_tasks()
     yield
 
 

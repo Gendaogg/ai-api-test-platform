@@ -7,6 +7,13 @@ import httpx
 from app.engine.assertion import all_assertions_passed, evaluate_assertions
 from app.engine.context import RuntimeContext
 from app.engine.extractor import extract_variables
+from app.engine.sanitizer import (
+    sanitize_assertion_results,
+    sanitize_data,
+    sanitize_request_snapshot,
+    sanitize_response_body,
+    sanitize_text_secrets,
+)
 
 MAX_RESPONSE_BODY_BYTES = 10 * 1024  # 响应体快照最大保留 10KB
 TRUNCATED_SUFFIX = "\n... [truncated]"
@@ -69,12 +76,15 @@ class CaseExecutor:
         context: RuntimeContext | None = None,
         timeout: float = 10.0,
         client: httpx.Client | None = None,
+        mask_secrets: bool = True,
     ) -> None:
         self.base_url = base_url
         self.context = context if context is not None else RuntimeContext()
         self.timeout = timeout
         # 支持外部注入 httpx.Client（如 MockTransport），便于零网络单元测试
         self._external_client = client
+        # 默认开启快照脱敏（Secure by Default）：真实请求仍发明文，但返回/落库快照自动打码
+        self.mask_secrets = mask_secrets
 
     def run_case(
         self,
@@ -147,17 +157,22 @@ class CaseExecutor:
             )
         except httpx.HTTPError as exc:
             elapsed_ms = int((time.perf_counter() - start) * 1000)
+            raw_error = f"{type(exc).__name__}: {exc}"
             return CaseExecutionResult(
                 case_id=case.case_id,
                 case_name=case.case_name,
                 status="error",
-                request_snapshot=request_snapshot,
+                request_snapshot=(
+                    sanitize_request_snapshot(request_snapshot)
+                    if self.mask_secrets
+                    else request_snapshot
+                ),
                 response_status=None,
                 response_time_ms=elapsed_ms,
                 response_body=None,
                 extracted_vars={},
                 assertion_results=[],
-                error_message=f"{type(exc).__name__}: {exc}",
+                error_message=sanitize_text_secrets(raw_error) if self.mask_secrets else raw_error,
             )
 
         elapsed_ms = int((time.perf_counter() - start) * 1000)
@@ -188,15 +203,28 @@ class CaseExecutor:
         assertion_results = evaluate_assertions(response_data, rendered_assertions)
         status = "passed" if all_assertions_passed(assertion_results) else "failed"
 
+        # 6. 返回结果前按策略脱敏（绝不影响上面已写入 RuntimeContext 的真实变量与已执行的断言）
+        truncated_body = _truncate_text(raw_text)
+        if self.mask_secrets:
+            safe_snapshot = sanitize_request_snapshot(request_snapshot)
+            safe_body = sanitize_response_body(truncated_body)
+            safe_extracted = sanitize_data(extracted_vars)
+            safe_assertions = sanitize_assertion_results(assertion_results)
+        else:
+            safe_snapshot = request_snapshot
+            safe_body = truncated_body
+            safe_extracted = extracted_vars
+            safe_assertions = assertion_results
+
         return CaseExecutionResult(
             case_id=case.case_id,
             case_name=case.case_name,
             status=status,
-            request_snapshot=request_snapshot,
+            request_snapshot=safe_snapshot,
             response_status=response.status_code,
             response_time_ms=elapsed_ms,
-            response_body=_truncate_text(raw_text),
-            extracted_vars=extracted_vars,
-            assertion_results=assertion_results,
+            response_body=safe_body,
+            extracted_vars=safe_extracted,
+            assertion_results=safe_assertions,
             error_message=None,
         )

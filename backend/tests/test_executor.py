@@ -85,15 +85,19 @@ def test_chained_login_and_authenticated_order_query() -> None:
 
     assert len(results) == 2
     assert results[0].status == "passed"
+    # RuntimeContext 保留明文供下游鉴权使用，而落库快照/extracted_vars 默认自动脱敏
+    assert ctx.get("token") == "jwt_tok_888"
     assert results[0].extracted_vars == {
-        "token": "jwt_tok_888",
+        "token": "***",
         "uid": 42,
         "trace_id": "trace-2026",
     }
+    assert results[0].request_snapshot["body"] == {"username": "tester01", "password": "***"}
     assert results[1].status == "passed"
-    # 验证请求快照保存的是变量替换后的真实 URL 和 Header
+    # 验证请求快照保存渲染后的真实 URL，且 Authorization 保留 Bearer 方案名并对凭据打码
     assert results[1].request_snapshot["url"] == "https://mock.local/api/orders/42"
-    assert results[1].request_snapshot["headers"]["Authorization"] == "Bearer jwt_tok_888"
+    assert results[1].request_snapshot["headers"]["Authorization"] == "Bearer ***"
+    assert results[1].request_snapshot["headers"]["X-Trace-Id"] == "trace-2026"
 
 
 def test_assertion_failure_marks_case_failed() -> None:
@@ -255,8 +259,11 @@ def test_chained_secure_cookie_extraction_over_plain_http() -> None:
         )
 
     assert results[0].status == "passed"
-    assert results[0].extracted_vars == {"session_id": "ABC123XYZ"}
+    # 下游接口 handler 已断言收到真实 SESSION_ID=ABC123XYZ，同时落库提取变量与请求头快照被自动脱敏
+    assert executor.context.get("session_id") == "ABC123XYZ"
+    assert results[0].extracted_vars == {"session_id": "***"}
     assert results[1].status == "passed"
+    assert results[1].request_snapshot["headers"]["Cookie"] == "SESSION_ID=***"
 
 
 def test_assertion_expected_renders_context_variables() -> None:

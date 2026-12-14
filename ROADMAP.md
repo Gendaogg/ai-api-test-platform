@@ -141,7 +141,7 @@
   - **目标文件**：`backend/app/engine/assertion.py`、`backend/app/schemas/test_case.py`、`backend/app/services/ai_service.py`、`frontend/src/views/CaseSuiteView.vue`、`backend/tests/test_assertion.py`
   - **动手步骤**：扩展断言类型与操作符，升级前端用例抽屉可视化配置与后端 Schema 校验，补齐单测。
 
-- [ ] **6.3 敏感信息脱敏（快照与 AI 诊断打码）与僵尸任务启动自愈**
+- [x] **6.3 敏感信息脱敏（快照与 AI 诊断打码）与僵尸任务启动自愈**
   - **目标文件**：`backend/app/engine/sanitizer.py`、`backend/app/engine/executor.py`、`backend/app/services/ai_service.py`、`backend/app/main.py`、`backend/tests/test_sanitizer.py`
   - **动手步骤**：对 `Authorization`/`Cookie`/`password`/`token` 等敏感字段在落库快照和外发大模型前自动脱敏；在 `lifespan` 启动时自动修复容器重启遗留的 `pending`/`running` 僵尸任务。
 
