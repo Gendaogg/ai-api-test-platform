@@ -101,3 +101,59 @@ class SwaggerImportResponse(BaseModel):
     updated_count: int
     skipped_count: int
     endpoints: list[EndpointRead]
+
+
+class ImpactedCaseRead(BaseModel):
+    case_id: int
+    case_name: str
+    category: str
+
+
+class DiffFieldChange(BaseModel):
+    area: str
+    field: str
+    change_type: Literal["added", "removed", "type_changed", "modified"]
+    breaking: bool
+    detail: str
+
+
+class EndpointDiffAddedItem(BaseModel):
+    name: str
+    method: str
+    path: str
+    description: str | None = None
+
+
+class EndpointDiffModifiedItem(BaseModel):
+    endpoint_id: int
+    name: str
+    method: str
+    path: str
+    breaking: bool
+    changes: list[DiffFieldChange]
+    impacted_cases: list[ImpactedCaseRead] = Field(default_factory=list)
+
+
+class EndpointDiffRemovedItem(BaseModel):
+    endpoint_id: int
+    name: str
+    method: str
+    path: str
+    impacted_cases: list[ImpactedCaseRead] = Field(default_factory=list)
+
+
+class SwaggerDiffSummary(BaseModel):
+    added_count: int
+    modified_count: int
+    breaking_count: int
+    removed_count: int
+    unchanged_count: int
+    impacted_case_count: int
+
+
+class SwaggerDiffResponse(BaseModel):
+    detected_format: str = "openapi"
+    summary: SwaggerDiffSummary
+    added: list[EndpointDiffAddedItem] = Field(default_factory=list)
+    modified: list[EndpointDiffModifiedItem] = Field(default_factory=list)
+    removed: list[EndpointDiffRemovedItem] = Field(default_factory=list)

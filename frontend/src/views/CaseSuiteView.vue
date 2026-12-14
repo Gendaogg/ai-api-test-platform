@@ -53,6 +53,20 @@
 
         <div class="toolbar-right">
           <el-button
+            :icon="Connection"
+            :disabled="!projectState.currentProjectId || !cases.length"
+            @click="openLineageDrawer()"
+          >
+            血缘检查
+          </el-button>
+          <el-button
+            :icon="FolderOpened"
+            :disabled="!projectState.currentProjectId"
+            @click="openSuitesDrawer"
+          >
+            测试套件 ({{ suites.length }})
+          </el-button>
+          <el-button
             :icon="Plus"
             :disabled="!projectState.currentProjectId"
             @click="openCaseDrawer()"
@@ -325,15 +339,193 @@
         </div>
       </template>
     </el-drawer>
+
+    <!-- 7.2 变量血缘图谱与断链检查抽屉 -->
+    <el-drawer
+      v-model="lineageDrawerVisible"
+      :title="lineageTargetSuite ? `变量血缘检查 — 套件「${lineageTargetSuite.name}」` : '变量血缘与断链检查'"
+      size="58%"
+      destroy-on-close
+    >
+      <div v-loading="lineageLoading" class="drawer-stack">
+        <template v-if="lineageReport">
+          <div class="lineage-summary-bar">
+            <el-tag :type="lineageReport.issue_count ? 'danger' : 'success'" effect="light">
+              {{ lineageReport.issue_count ? `发现 ${lineageReport.issue_count} 处断链/乱序风险` : '全部变量链路完整' }}
+            </el-tag>
+            <el-tag v-if="lineageReport.has_cycle" type="danger">检测到循环依赖</el-tag>
+            <el-tag type="info" effect="plain">
+              环境变量：{{ lineageReport.env_var_names.length ? lineageReport.env_var_names.join(', ') : '无' }}
+            </el-tag>
+            <el-button
+              v-if="lineageReport.needs_reorder && !lineageReport.has_cycle"
+              type="primary"
+              size="small"
+              :loading="applyingTopoOrder"
+              @click="applyTopologicalOrder"
+            >
+              一键拓扑排序
+            </el-button>
+          </div>
+
+          <div v-if="lineageReport.issues.length" class="lineage-issues">
+            <el-alert
+              v-for="(issue, idx) in lineageReport.issues"
+              :key="idx"
+              type="error"
+              show-icon
+              :closable="false"
+              :title="issue.message"
+            />
+          </div>
+
+          <el-divider content-position="left">变量生产 → 消费依赖边 ({{ lineageReport.edges.length }})</el-divider>
+          <el-table
+            :data="lineageReport.edges"
+            size="small"
+            border
+            empty-text="当前用例集暂无跨步骤变量引用"
+          >
+            <el-table-column prop="var_name" label="变量名" width="130">
+              <template #default="{ row }">
+                <span class="mono-text">{{ row.var_name }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column prop="from_label" label="来源（生产者）" min-width="150" show-overflow-tooltip />
+            <el-table-column prop="to_case_name" label="目标（消费者）" min-width="150" show-overflow-tooltip />
+            <el-table-column label="状态" width="100" align="center">
+              <template #default="{ row }">
+                <el-tag :type="row.status === 'ok' ? 'success' : 'danger'" size="small">
+                  {{ row.status === 'ok' ? '正常' : '顺序倒置' }}
+                </el-tag>
+              </template>
+            </el-table-column>
+          </el-table>
+
+          <el-divider content-position="left">建议执行顺序</el-divider>
+          <el-table :data="lineageReport.suggested_order" size="small" border>
+            <el-table-column prop="old_order_index" label="原顺序" width="82" align="center" />
+            <el-table-column prop="suggested_order_index" label="建议顺序" width="90" align="center" />
+            <el-table-column prop="case_name" label="用例名称" min-width="200" show-overflow-tooltip />
+          </el-table>
+        </template>
+      </div>
+    </el-drawer>
+
+    <!-- 7.1 测试套件管理与并发执行抽屉 -->
+    <el-drawer
+      v-model="suitesDrawerVisible"
+      title="测试套件（上下文隔离 · 并发执行）"
+      size="64%"
+      destroy-on-close
+    >
+      <div class="drawer-stack">
+        <div class="suite-toolbar">
+          <div class="suite-toolbar-left">
+            <span class="muted">并发度</span>
+            <el-input-number v-model="suiteConcurrency" :min="1" :max="8" size="small" style="width: 100px" />
+            <el-button
+              type="primary"
+              size="small"
+              :icon="VideoPlay"
+              :loading="runningSuites"
+              :disabled="!selectedSuiteIds.length || !selectedEnvId"
+              @click="runSelectedSuites"
+            >
+              并发运行选中套件 ({{ selectedSuiteIds.length }})
+            </el-button>
+          </div>
+          <el-button size="small" :icon="Plus" @click="openSuiteEditor()">新建套件</el-button>
+        </div>
+
+        <el-table
+          :data="suites"
+          row-key="id"
+          v-loading="suitesLoading"
+          border
+          size="small"
+          empty-text="暂无测试套件，可按角色/业务流创建多个隔离套件并发回归"
+          @selection-change="(rows) => (selectedSuiteIds = rows.map((r) => r.id))"
+        >
+          <el-table-column type="selection" width="44" />
+          <el-table-column prop="name" label="套件名称" min-width="150" show-overflow-tooltip />
+          <el-table-column prop="case_count" label="用例数" width="76" align="center" />
+          <el-table-column label="套件变量" min-width="140" show-overflow-tooltip>
+            <template #default="{ row }">
+              <span class="mono-text">
+                {{ Object.keys(row.variables || {}).length ? Object.keys(row.variables).join(', ') : '-' }}
+              </span>
+            </template>
+          </el-table-column>
+          <el-table-column label="操作" width="210" align="right">
+            <template #default="{ row }">
+              <el-button type="primary" link size="small" @click="openLineageDrawer(row)">血缘</el-button>
+              <el-button type="primary" link size="small" @click="openSuiteEditor(row)">编辑</el-button>
+              <el-popconfirm title="确认删除该套件（不会删除用例）？" @confirm="deleteSuite(row.id)">
+                <template #reference>
+                  <el-button type="danger" link size="small">删除</el-button>
+                </template>
+              </el-popconfirm>
+            </template>
+          </el-table-column>
+        </el-table>
+
+        <!-- 套件创建 / 编辑表单 -->
+        <el-card v-if="suiteEditorVisible" shadow="never" class="suite-editor-card">
+          <template #header>
+            <div class="suite-toolbar">
+              <strong>{{ editingSuiteId ? '编辑测试套件' : '新建测试套件' }}</strong>
+              <el-button link size="small" @click="suiteEditorVisible = false">收起</el-button>
+            </div>
+          </template>
+          <el-form label-width="92px" size="small">
+            <el-form-item label="套件名称" required>
+              <el-input v-model="suiteForm.name" placeholder="例如：管理员交易全链路 / 越权专项" />
+            </el-form-item>
+            <el-form-item label="套件说明">
+              <el-input v-model="suiteForm.description" placeholder="可选，描述本套件覆盖的业务流" />
+            </el-form-item>
+            <el-form-item label="套件变量">
+              <el-input
+                v-model="suiteForm.variablesText"
+                type="textarea"
+                :rows="2"
+                placeholder='JSON 对象，例如 {"username": "admin01"}，仅在当前套件上下文生效'
+              />
+            </el-form-item>
+            <el-form-item label="包含用例" required>
+              <el-select
+                v-model="suiteForm.caseIds"
+                multiple
+                filterable
+                placeholder="按执行顺序勾选套件内的用例"
+                style="width: 100%"
+              >
+                <el-option
+                  v-for="c in cases"
+                  :key="c.id"
+                  :label="`[#${c.order_index}] ${c.name}`"
+                  :value="c.id"
+                />
+              </el-select>
+            </el-form-item>
+            <div class="drawer-footer">
+              <el-button @click="suiteEditorVisible = false">取消</el-button>
+              <el-button type="primary" :loading="savingSuite" @click="saveSuite">保存套件</el-button>
+            </div>
+          </el-form>
+        </el-card>
+      </div>
+    </el-drawer>
   </el-card>
 </template>
 
 <script setup>
 import { computed, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { Delete, Plus, Search, VideoPlay } from '@element-plus/icons-vue'
+import { Connection, Delete, FolderOpened, Plus, Search, VideoPlay } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
-import { casesApi, endpointsApi, envsApi, tasksApi } from '../api'
+import { casesApi, endpointsApi, envsApi, suitesApi, tasksApi } from '../api'
 import { projectState } from '../stores/projectState'
 
 const router = useRouter()
@@ -354,6 +546,30 @@ const currentPage = ref(1)
 const pageSize = ref(10)
 const selectedCaseIds = ref([])
 const caseTableRef = ref(null)
+
+// 7.1 测试套件状态
+const suites = ref([])
+const suitesDrawerVisible = ref(false)
+const suitesLoading = ref(false)
+const selectedSuiteIds = ref([])
+const suiteConcurrency = ref(3)
+const runningSuites = ref(false)
+const suiteEditorVisible = ref(false)
+const editingSuiteId = ref(null)
+const savingSuite = ref(false)
+const suiteForm = reactive({
+  name: '',
+  description: '',
+  variablesText: '{}',
+  caseIds: [],
+})
+
+// 7.2 变量血缘检查状态
+const lineageDrawerVisible = ref(false)
+const lineageLoading = ref(false)
+const lineageReport = ref(null)
+const lineageTargetSuite = ref(null)
+const applyingTopoOrder = ref(false)
 
 const drawerVisible = ref(false)
 const editingCaseId = ref(null)
@@ -452,12 +668,18 @@ async function fetchAllProjectData() {
     cases.value = []
     endpoints.value = []
     envs.value = []
+    suites.value = []
     selectedEnvId.value = null
     return
   }
-  const [epList, envList] = await Promise.all([endpointsApi.list(pid), envsApi.list(pid)])
+  const [epList, envList, suiteList] = await Promise.all([
+    endpointsApi.list(pid),
+    envsApi.list(pid),
+    suitesApi.list(pid),
+  ])
   endpoints.value = epList
   envs.value = envList
+  suites.value = suiteList
   if (!envList.some((e) => e.id === selectedEnvId.value)) {
     selectedEnvId.value = envList.length > 0 ? envList[0].id : null
   }
@@ -733,6 +955,127 @@ async function runCases(runAll) {
     running.value = false
   }
 }
+
+async function fetchSuites() {
+  if (!projectState.currentProjectId) {
+    suites.value = []
+    return
+  }
+  suitesLoading.value = true
+  try {
+    suites.value = await suitesApi.list(projectState.currentProjectId)
+  } finally {
+    suitesLoading.value = false
+  }
+}
+
+function openSuitesDrawer() {
+  suitesDrawerVisible.value = true
+  suiteEditorVisible.value = false
+  selectedSuiteIds.value = []
+  fetchSuites()
+}
+
+function openSuiteEditor(row = null) {
+  editingSuiteId.value = row ? row.id : null
+  suiteForm.name = row ? row.name : ''
+  suiteForm.description = row ? row.description || '' : ''
+  suiteForm.variablesText = JSON.stringify(row?.variables || {}, null, 2)
+  suiteForm.caseIds = row ? (row.cases || []).map((c) => c.case_id) : []
+  suiteEditorVisible.value = true
+}
+
+async function saveSuite() {
+  if (!suiteForm.name.trim()) {
+    ElMessage.warning('请填写套件名称')
+    return
+  }
+  const variables = parseJsonObject(suiteForm.variablesText, '套件变量')
+  if (!variables) return
+
+  savingSuite.value = true
+  try {
+    const payload = {
+      name: suiteForm.name.trim(),
+      description: suiteForm.description.trim() || null,
+      variables,
+      cases: suiteForm.caseIds.map((cid, idx) => ({
+        case_id: cid,
+        order_index: (idx + 1) * 10,
+      })),
+    }
+    if (editingSuiteId.value) {
+      await suitesApi.update(editingSuiteId.value, payload)
+      ElMessage.success('测试套件已更新')
+    } else {
+      await suitesApi.create(projectState.currentProjectId, payload)
+      ElMessage.success('测试套件已创建')
+    }
+    suiteEditorVisible.value = false
+    await fetchSuites()
+  } finally {
+    savingSuite.value = false
+  }
+}
+
+async function deleteSuite(suiteId) {
+  await suitesApi.remove(suiteId)
+  ElMessage.success('测试套件已删除')
+  selectedSuiteIds.value = selectedSuiteIds.value.filter((id) => id !== suiteId)
+  await fetchSuites()
+}
+
+async function runSelectedSuites() {
+  if (!selectedEnvId.value) {
+    ElMessage.warning('请先选择执行环境')
+    return
+  }
+  if (!selectedSuiteIds.value.length) return
+  runningSuites.value = true
+  try {
+    const res = await tasksApi.runSuites({
+      project_id: projectState.currentProjectId,
+      env_id: selectedEnvId.value,
+      suite_ids: selectedSuiteIds.value,
+      max_concurrency: suiteConcurrency.value,
+    })
+    ElMessage.success(`套件并发任务 #${res.task_id} 已提交执行`)
+    suitesDrawerVisible.value = false
+    router.push({ path: '/reports', query: { taskId: String(res.task_id) } })
+  } finally {
+    runningSuites.value = false
+  }
+}
+
+async function openLineageDrawer(suite = null) {
+  lineageTargetSuite.value = suite
+  lineageDrawerVisible.value = true
+  lineageLoading.value = true
+  try {
+    const params = {}
+    if (selectedEnvId.value) params.env_id = selectedEnvId.value
+    if (suite?.id) params.suite_id = suite.id
+    lineageReport.value = await casesApi.lineage(projectState.currentProjectId, params)
+  } finally {
+    lineageLoading.value = false
+  }
+}
+
+async function applyTopologicalOrder() {
+  applyingTopoOrder.value = true
+  try {
+    const res = await casesApi.applyTopologicalOrder(projectState.currentProjectId, {
+      env_id: selectedEnvId.value || null,
+      suite_id: lineageTargetSuite.value?.id || null,
+    })
+    ElMessage.success(`已按变量依赖拓扑排序更新 ${res.updated_count} 条执行顺序`)
+    await openLineageDrawer(lineageTargetSuite.value)
+    await fetchCases()
+    if (lineageTargetSuite.value) await fetchSuites()
+  } finally {
+    applyingTopoOrder.value = false
+  }
+}
 </script>
 
 <style scoped>
@@ -779,5 +1122,32 @@ async function runCases(runAll) {
   display: flex;
   justify-content: flex-end;
   gap: 10px;
+}
+
+.drawer-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.lineage-summary-bar,
+.suite-toolbar,
+.suite-toolbar-left {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.lineage-issues {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.suite-editor-card {
+  margin-top: 8px;
+  background: #f9fafb;
 }
 </style>

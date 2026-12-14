@@ -101,6 +101,17 @@
                 <el-radio-button value="passed">通过 ({{ activeTask.passed_count }})</el-radio-button>
               </el-radio-group>
               <el-button
+                v-if="activeTask.failed_count > 0"
+                type="warning"
+                plain
+                size="small"
+                :icon="MagicStick"
+                :disabled="activeTask.status === 'pending' || activeTask.status === 'running'"
+                @click="openTaskSummaryDrawer(false)"
+              >
+                {{ activeTask.ai_summary ? '查看 AI 聚类总结' : 'AI 聚类总结' }}
+              </el-button>
+              <el-button
                 size="small"
                 :icon="Download"
                 :loading="exportingJunit"
@@ -164,6 +175,16 @@
                         @click.stop="copyCurl(log)"
                       >
                         复制 cURL
+                      </el-button>
+                      <el-button
+                        v-if="log.status !== 'passed'"
+                        type="warning"
+                        size="small"
+                        plain
+                        :icon="Tools"
+                        @click.stop="openHealDrawer(log)"
+                      >
+                        AI 自愈
                       </el-button>
                       <el-button
                         v-if="log.status !== 'passed'"
@@ -329,12 +350,137 @@
       />
     </div>
   </el-drawer>
+
+  <!-- 7.4 任务级失败聚类与 AI 根因总结抽屉 -->
+  <el-drawer
+    v-model="summaryDrawerVisible"
+    :title="`AI 任务失败聚类总结 — Task #${activeTask?.id || ''}`"
+    size="54%"
+  >
+    <div class="diag-container">
+      <div class="diag-toolbar">
+        <div class="diag-tags">
+          <el-tag v-if="summaryResult?.cascade_suspected" type="danger" effect="light" size="small">
+            疑似级联失败
+          </el-tag>
+          <el-tag
+            v-if="summaryResult"
+            :type="summaryResult.cached ? 'success' : 'primary'"
+            effect="plain"
+            size="small"
+          >
+            {{ summaryResult.cached ? '缓存命中' : `实时分析 (${summaryResult.model})` }}
+          </el-tag>
+        </div>
+        <div class="diag-actions">
+          <el-select
+            v-model="selectedDiagModel"
+            filterable
+            allow-create
+            default-first-option
+            placeholder="选择或输入模型 ID"
+            size="small"
+            style="width: 185px"
+          >
+            <el-option
+              v-for="m in aiConfig?.available_models || []"
+              :key="m"
+              :label="m"
+              :value="m"
+            />
+          </el-select>
+          <el-button
+            size="small"
+            :icon="Refresh"
+            :loading="summaryLoading"
+            @click="openTaskSummaryDrawer(true)"
+          >
+            重新汇总
+          </el-button>
+        </div>
+      </div>
+
+      <el-table
+        v-if="summaryResult?.clusters?.length"
+        :data="summaryResult.clusters"
+        size="small"
+        border
+      >
+        <el-table-column prop="label" label="失败聚类分组" min-width="180" />
+        <el-table-column prop="count" label="条数" width="68" align="center" />
+        <el-table-column label="代表用例" min-width="180" show-overflow-tooltip>
+          <template #default="{ row }">{{ (row.case_names || []).join('、') }}</template>
+        </el-table-column>
+      </el-table>
+
+      <div
+        v-loading="summaryLoading"
+        element-loading-text="正在聚类失败日志并生成任务级根因总结..."
+        class="markdown-body"
+        v-html="renderedSummaryHtml"
+      />
+    </div>
+  </el-drawer>
+
+  <!-- 7.4 AI 用例自愈补丁预览与一键应用抽屉 -->
+  <el-drawer
+    v-model="healDrawerVisible"
+    :title="`AI 用例自愈建议 — ${healTargetLog?.case_name || ''}`"
+    size="56%"
+    destroy-on-close
+  >
+    <div v-loading="healLoading" element-loading-text="正在评估失败根因并生成强校验修复补丁..." class="diag-container">
+      <template v-if="healResult">
+        <el-alert
+          :type="healResult.patch.can_auto_heal ? 'success' : 'warning'"
+          show-icon
+          :closable="false"
+          :title="
+            healResult.patch.can_auto_heal
+              ? `建议自愈修复（模型 ${healResult.model} · 尝试 ${healResult.attempts} 次）`
+              : '判定为服务端/真实业务缺陷，禁止通过篡改用例掩盖 Bug'
+          "
+          :description="healResult.patch.reason"
+        />
+
+        <template v-if="healResult.patch.can_auto_heal">
+          <div v-for="diffItem in healPatchDiffList" :key="diffItem.field" class="section-block">
+            <div class="section-label">变更字段：{{ diffItem.label }}</div>
+            <el-row :gutter="10">
+              <el-col :span="12">
+                <div class="muted" style="margin-bottom: 4px">当前用例配置</div>
+                <pre class="code-block">{{ JSON.stringify(diffItem.before, null, 2) }}</pre>
+              </el-col>
+              <el-col :span="12">
+                <div class="muted" style="margin-bottom: 4px">AI 建议补丁</div>
+                <pre class="code-block">{{ JSON.stringify(diffItem.after, null, 2) }}</pre>
+              </el-col>
+            </el-row>
+          </div>
+        </template>
+      </template>
+    </div>
+
+    <template #footer>
+      <div class="diag-actions" style="justify-content: flex-end">
+        <el-button @click="healDrawerVisible = false">关闭</el-button>
+        <el-button
+          v-if="healResult?.patch?.can_auto_heal"
+          type="primary"
+          :loading="applyingHeal"
+          @click="applyHealPatch"
+        >
+          确认应用补丁到用例
+        </el-button>
+      </div>
+    </template>
+  </el-drawer>
 </template>
 
 <script setup>
 import { computed, onUnmounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
-import { CopyDocument, Download, MagicStick, Refresh } from '@element-plus/icons-vue'
+import { CopyDocument, Download, MagicStick, Refresh, Tools } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import { marked } from 'marked'
 import { aiApi, tasksApi } from '../api'
@@ -364,6 +510,17 @@ const diagLoading = ref(false)
 const diagResult = ref(null)
 const aiConfig = ref(null)
 const selectedDiagModel = ref('')
+
+// 7.4 任务级聚类总结与自愈补丁状态
+const summaryDrawerVisible = ref(false)
+const summaryLoading = ref(false)
+const summaryResult = ref(null)
+
+const healDrawerVisible = ref(false)
+const healTargetLog = ref(null)
+const healLoading = ref(false)
+const healResult = ref(null)
+const applyingHeal = ref(false)
 
 const pagedTasks = computed(() => {
   const start = (taskPage.value - 1) * taskPageSize.value
@@ -546,6 +703,32 @@ const renderedDiagnosisHtml = computed(() => {
   return marked.parse(escapeRawHtml(diagResult.value.diagnosis))
 })
 
+const renderedSummaryHtml = computed(() => {
+  if (!summaryResult.value?.summary) return ''
+  return marked.parse(escapeRawHtml(summaryResult.value.summary))
+})
+
+const healPatchDiffList = computed(() => {
+  if (!healResult.value?.patch) return []
+  const patch = healResult.value.patch
+  const cur = healResult.value.current_case || {}
+  const mapping = [
+    ['patched_request_headers', 'request_headers', 'Headers'],
+    ['patched_request_params', 'request_params', 'Query Params'],
+    ['patched_request_body', 'request_body', 'JSON Body'],
+    ['patched_extractors', 'extractors', '提取规则 (extractors)'],
+    ['patched_assertions', 'assertions', '断言规则 (assertions)'],
+  ]
+  return mapping
+    .filter(([patchKey]) => patch[patchKey] !== null && patch[patchKey] !== undefined)
+    .map(([patchKey, curKey, label]) => ({
+      field: curKey,
+      label,
+      before: cur[curKey],
+      after: patch[patchKey],
+    }))
+})
+
 function stopPolling() {
   if (pollTimer) {
     clearInterval(pollTimer)
@@ -661,6 +844,68 @@ async function openDiagnosisDrawer(log, forceRefresh = false) {
     log.ai_diagnosis = res.diagnosis
   } finally {
     diagLoading.value = false
+  }
+}
+
+async function ensureAiConfigLoaded() {
+  if (aiConfig.value) return
+  try {
+    const cfg = await aiApi.getConfig()
+    aiConfig.value = cfg
+    if (!selectedDiagModel.value) {
+      selectedDiagModel.value = cfg.default_model
+    }
+  } catch {
+    // 忽略配置读取失败
+  }
+}
+
+async function openTaskSummaryDrawer(forceRefresh = false) {
+  if (!activeTask.value?.id) return
+  summaryDrawerVisible.value = true
+  summaryLoading.value = true
+  if (forceRefresh) {
+    summaryResult.value = null
+  }
+  await ensureAiConfigLoaded()
+  try {
+    const res = await tasksApi.aiSummary(activeTask.value.id, {
+      force_refresh: forceRefresh,
+      model: selectedDiagModel.value.trim() || null,
+    })
+    summaryResult.value = res
+    activeTask.value.ai_summary = res.summary
+  } finally {
+    summaryLoading.value = false
+  }
+}
+
+async function openHealDrawer(log) {
+  healTargetLog.value = log
+  healResult.value = null
+  healDrawerVisible.value = true
+  healLoading.value = true
+  await ensureAiConfigLoaded()
+  try {
+    healResult.value = await tasksApi.aiHealLog(log.id, {
+      model: selectedDiagModel.value.trim() || null,
+    })
+  } finally {
+    healLoading.value = false
+  }
+}
+
+async function applyHealPatch() {
+  if (!healTargetLog.value?.id || !healResult.value?.patch?.can_auto_heal) return
+  applyingHeal.value = true
+  try {
+    const res = await tasksApi.applyHealLog(healTargetLog.value.id, {
+      patch: healResult.value.patch,
+    })
+    ElMessage.success(res.message || '自愈补丁已应用，请重新运行回归验证')
+    healDrawerVisible.value = false
+  } finally {
+    applyingHeal.value = false
   }
 }
 

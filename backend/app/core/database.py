@@ -1,9 +1,13 @@
 from collections.abc import Generator
+import logging
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, inspect, text
+from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from app.core.config import settings
+
+logger = logging.getLogger(__name__)
 
 # 保留对 SQLite 的兼容判断：只有 SQLite 才需要 check_same_thread=False，连 MySQL 时传空字典
 connect_args = (
@@ -42,3 +46,14 @@ def get_db() -> Generator[Session, None, None]:
         yield db
     finally:
         db.close()
+
+
+def ensure_schema_updates(bind_engine: Engine = engine) -> None:
+    """幂等补齐增量列（兼容既有 SQLite / MySQL 库在引入 Alembic 前平滑升级）。"""
+    inspector = inspect(bind_engine)
+    if "execution_tasks" in inspector.get_table_names():
+        cols = {col["name"] for col in inspector.get_columns("execution_tasks")}
+        if "ai_summary" not in cols:
+            with bind_engine.begin() as conn:
+                conn.execute(text("ALTER TABLE execution_tasks ADD COLUMN ai_summary TEXT"))
+            logger.info("Added missing column execution_tasks.ai_summary")

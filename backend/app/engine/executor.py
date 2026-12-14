@@ -1,3 +1,5 @@
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import time
 from typing import Any
@@ -228,3 +230,83 @@ class CaseExecutor:
             assertion_results=safe_assertions,
             error_message=None,
         )
+
+
+@dataclass
+class SuiteSpec:
+    """单个测试套件的纯 Python 执行规格（套件内串行，套件间上下文完全隔离）。"""
+
+    suite_id: int
+    suite_name: str
+    cases: list[CaseSpec] = field(default_factory=list)
+    suite_vars: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class SuiteExecutionResult:
+    """单个测试套件的执行汇总结果。"""
+
+    suite_id: int
+    suite_name: str
+    results: list[CaseExecutionResult] = field(default_factory=list)
+    duration_ms: int = 0
+
+
+def run_suites_concurrently(
+    base_url: str,
+    suites: list[SuiteSpec],
+    env_vars: dict[str, Any] | None = None,
+    timeout: float = 10.0,
+    max_concurrency: int = 3,
+    mask_secrets: bool = True,
+    client_factory: Callable[[], httpx.Client] | None = None,
+) -> list[SuiteExecutionResult]:
+    """受控并发执行多个测试套件：每个套件拥有独立 RuntimeContext 与独立 httpx.Client。
+
+    - 套件内部：按顺序串行执行，保障前置登录/提取变量的链式依赖；
+    - 套件之间：使用受控线程池并发执行，互不污染变量上下文，并按输入套件顺序返回结果。
+    """
+    if not suites:
+        return []
+
+    base_env = dict(env_vars) if env_vars else {}
+    workers = max(1, min(max_concurrency, len(suites)))
+
+    def _run_one(suite: SuiteSpec) -> SuiteExecutionResult:
+        merged_vars = {**base_env, **(suite.suite_vars or {})}
+        ctx = RuntimeContext(merged_vars)
+        start = time.perf_counter()
+
+        if client_factory is not None:
+            with client_factory() as client:
+                executor = CaseExecutor(
+                    base_url=base_url,
+                    context=ctx,
+                    timeout=timeout,
+                    client=client,
+                    mask_secrets=mask_secrets,
+                )
+                case_results = executor.run_suite(suite.cases)
+        else:
+            executor = CaseExecutor(
+                base_url=base_url,
+                context=ctx,
+                timeout=timeout,
+                mask_secrets=mask_secrets,
+            )
+            case_results = executor.run_suite(suite.cases)
+
+        elapsed_ms = int((time.perf_counter() - start) * 1000)
+        return SuiteExecutionResult(
+            suite_id=suite.suite_id,
+            suite_name=suite.suite_name,
+            results=case_results,
+            duration_ms=elapsed_ms,
+        )
+
+    if workers == 1 or len(suites) == 1:
+        return [_run_one(suite) for suite in suites]
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(_run_one, suite) for suite in suites]
+        return [f.result() for f in futures]

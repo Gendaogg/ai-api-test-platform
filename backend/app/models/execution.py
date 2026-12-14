@@ -32,6 +32,7 @@ class ExecutionTask(Base):
         DateTime, server_default=func.now(), nullable=False
     )
     finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    ai_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class ExecutionLog(Base):

@@ -4,6 +4,8 @@ import re
 import time
 from typing import Any
 
+from urllib.parse import urlsplit
+
 import httpx
 from openai import OpenAI, OpenAIError
 from pydantic import ValidationError
@@ -18,7 +20,7 @@ from app.engine.sanitizer import (
     sanitize_text_secrets,
     sanitize_url,
 )
-from app.schemas.ai import AIGeneratedCaseList
+from app.schemas.ai import AICaseHealPatch, AIGeneratedCaseList
 
 logger = logging.getLogger(__name__)
 
@@ -426,3 +428,258 @@ def diagnose_failed_log(
         raise AIServiceError("大模型返回的诊断内容为空，请稍后重试。")
 
     return diagnosis, model_name
+
+
+TASK_SUMMARY_SYSTEM_PROMPT = """你是一名资深测试开发架构师（SDET），擅长从大批量接口回归失败聚类中快速定位核心阻塞根因。
+请根据已聚类的失败分组与任务汇总数据，输出一份精炼、可直接发给研发团队的中文 Markdown 总结报告，严格包含以下三段：
+
+### ① 失败聚类与根因总览
+（明确区分“单个上游问题引发的级联失败（如登录失败导致下游批量 401）”与“相互独立的后端/用例问题”）
+
+### ② 优先级修复建议
+（按投入产出比排序，指出先解决哪 1~2 个根因就能一次性恢复最多用例）
+
+### ③ 本次回归质量结论
+（给出是否建议放行发布、重点风险接口与后续补测建议）"""
+
+
+CASE_HEAL_SYSTEM_PROMPT = """你是一名严谨的资深测试开发工程师（SDET），负责审查失败的接口自动化用例，并判断是否适合通过修改测试用例完成“自愈修复”。
+
+你必须严格只输出一个合法 JSON 对象（不要输出 Markdown 代码块或额外文字），格式如下：
+{
+  "can_auto_heal": true | false,
+  "reason": "简明扼要说明根因及为何建议/不建议修改用例",
+  "patched_request_headers": null 或 完整替换后的字典,
+  "patched_request_params": null 或 完整替换后的字典,
+  "patched_request_body": null 或 完整替换后的字典,
+  "patched_extractors": null 或 完整替换后的提取规则数组,
+  "patched_assertions": null 或 完整替换后的断言规则数组
+}
+
+【严守工程防篡改红线（极其重要）】
+1. **绝不掩盖后端真 Bug**：若响应为 HTTP 5xx 服务端异常、空指针/数据库报错、或明显违反接口契约的业务缺陷，**必须设置 `"can_auto_heal": false`**，并将所有 `patched_*` 设为 `null`，严禁把断言改成 `status_code eq 500` 来“骗绿”！
+2. **仅修复用例自身过时/构造错误**：例如接口文档契约升级导致字段名变化、状态码从 200 合理变更为 201/204、断言误写死枚举首项、或提取表达式 JSONPath 与真实响应结构不匹配。
+3. **只填需要修改的字段**：未改动的字段一律填 `null`；若修改 `patched_assertions`，必须返回该用例完整的新断言数组（至少 1 条），且严格遵守平台枚举规范：
+   - type: status_code | jsonpath | response_time | header | cookie | json_schema
+   - operator: eq | neq | contains | exists | lt | gt | in | regex | length_eq | length_gt | length_lt | schema
+   - extractor source: body | header | cookie | status_code
+4. **严禁破坏脱敏凭据占位符**：保留原有 `{{token}}` / `{{email}}` / `{{password}}` 等变量引用，不要用 `***` 覆盖变量占位符。"""
+
+
+def cluster_failed_logs(logs: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], bool]:
+    """对任务中的失败/异常日志按错误特征确定性聚类，并识别上游鉴权级联失败。"""
+    failed_logs = [log for log in logs if str(log.get("status", "")).lower() != "passed"]
+    if not failed_logs:
+        return [], False
+
+    clusters_map: dict[str, dict[str, Any]] = {}
+    auth_fail_count = 0
+    login_failed = False
+
+    for raw_log in failed_logs:
+        safe = sanitize_log_for_ai(raw_log)
+        status = str(safe.get("status") or "failed").lower()
+        resp_status = safe.get("response_status")
+        snap = safe.get("request_snapshot") or {}
+        raw_url = str(snap.get("url") or "")
+        path = urlsplit(raw_url).path or "/"
+        case_name = str(safe.get("case_name") or f"Case #{safe.get('case_id', '')}")
+        log_id = int(safe.get("id") or 0)
+
+        if "login" in path.lower() or "auth" in path.lower() or "登录" in case_name:
+            login_failed = True
+
+        if status == "error":
+            err_msg = str(safe.get("error_message") or "RequestError")
+            err_type = err_msg.split(":", 1)[0].strip() or "RequestError"
+            fingerprint = f"error:{err_type}"
+            label = f"网络/请求异常 ({err_type})"
+            sample_err = err_msg[:200]
+        elif resp_status in (401, 403):
+            auth_fail_count += 1
+            fingerprint = f"http_auth:{resp_status}"
+            label = f"鉴权/权限拒绝 (HTTP {resp_status})"
+            sample_err = f"HTTP {resp_status} on {path}"
+        elif isinstance(resp_status, int) and resp_status >= 500:
+            fingerprint = f"http_5xx:{resp_status}:{path}"
+            label = f"服务端异常 HTTP {resp_status} ({path})"
+            body_preview = str(safe.get("response_body") or "")[:180]
+            sample_err = body_preview or f"HTTP {resp_status} on {path}"
+        else:
+            assertions = safe.get("assertion_results") or []
+            first_fail = next(
+                (a for a in assertions if isinstance(a, dict) and not a.get("passed")),
+                None,
+            )
+            if first_fail and isinstance(first_fail.get("rule"), dict):
+                r_type = first_fail["rule"].get("type", "unknown")
+                r_op = first_fail["rule"].get("operator", "unknown")
+                fingerprint = f"assert:{resp_status}:{r_type}:{r_op}"
+                label = f"断言失败 HTTP {resp_status} ({r_type} {r_op})"
+                sample_err = str(first_fail.get("message") or "Assertion failed")[:200]
+            else:
+                fingerprint = f"failed:{resp_status}:{path}"
+                label = f"执行失败 HTTP {resp_status} ({path})"
+                sample_err = f"HTTP {resp_status} on {path}"
+
+        bucket = clusters_map.get(fingerprint)
+        if bucket is None:
+            clusters_map[fingerprint] = {
+                "fingerprint": fingerprint,
+                "label": label,
+                "count": 1,
+                "case_names": [case_name],
+                "log_ids": [log_id],
+                "sample_error": sample_err,
+            }
+        else:
+            bucket["count"] += 1
+            if len(bucket["case_names"]) < 10:
+                bucket["case_names"].append(case_name)
+            bucket["log_ids"].append(log_id)
+
+    clusters = sorted(clusters_map.values(), key=lambda c: (-c["count"], c["fingerprint"]))
+    cascade_suspected = (login_failed and auth_fail_count >= 1) or auth_fail_count >= 3
+    return clusters, cascade_suspected
+
+
+def summarize_task_failures(
+    task_info: dict[str, Any],
+    logs: list[dict[str, Any]],
+    client: Any | None = None,
+    model: str | None = None,
+) -> tuple[str, list[dict[str, Any]], bool, str]:
+    """先确定性聚类失败日志，再交由大模型输出任务级根因汇总 Markdown。"""
+    clusters, cascade_suspected = cluster_failed_logs(logs)
+    if not clusters:
+        raise AIServiceError("本次测试任务无失败或异常用例，无需生成失败聚类总结。")
+
+    active_client = client if client is not None else _build_openai_client()
+    model_name = model or settings.llm_model
+
+    payload = {
+        "task_summary": {
+            "task_id": task_info.get("id"),
+            "total_count": task_info.get("total_count"),
+            "passed_count": task_info.get("passed_count"),
+            "failed_count": task_info.get("failed_count"),
+            "duration_ms": task_info.get("duration_ms"),
+            "cascade_suspected": cascade_suspected,
+        },
+        "failure_clusters": clusters,
+    }
+    messages = [
+        {"role": "system", "content": TASK_SUMMARY_SYSTEM_PROMPT},
+        {
+            "role": "user",
+            "content": (
+                "以下是本次回归任务的失败聚类摘要，请按三段式 Markdown 输出总结：\n\n"
+                + json.dumps(payload, ensure_ascii=False, indent=2)
+            ),
+        },
+    ]
+
+    try:
+        completion = active_client.chat.completions.create(
+            model=model_name,
+            messages=messages,
+            temperature=0.2,
+        )
+    except OpenAIError as exc:
+        logger.exception("LLM API request failed during task failure summary")
+        raise AIServiceError(f"调用大模型生成任务总结失败：{exc}") from exc
+    except Exception as exc:
+        logger.exception("Unexpected error during task failure summary")
+        raise AIServiceError(f"AI 任务总结发生未知错误：{exc}") from exc
+
+    summary = ""
+    if completion.choices and completion.choices[0].message:
+        summary = (completion.choices[0].message.content or "").strip()
+    if not summary:
+        raise AIServiceError("大模型返回的任务总结为空，请稍后重试。")
+
+    return summary, clusters, cascade_suspected, model_name
+
+
+def generate_case_heal_patch(
+    log_context: dict[str, Any],
+    current_case: dict[str, Any],
+    endpoint_info: dict[str, Any] | None = None,
+    max_retries: int = 2,
+    client: Any | None = None,
+    model: str | None = None,
+) -> tuple[AICaseHealPatch, int, str]:
+    """分析单条失败日志并输出经 Pydantic 强校验的自愈修复补丁（最多重试 2 次）。"""
+    active_client = client if client is not None else _build_openai_client()
+    model_name = model or settings.llm_model
+
+    safe_log = sanitize_log_for_ai(log_context)
+    safe_log["response_body"] = _truncate_for_prompt(safe_log.get("response_body"))
+
+    payload: dict[str, Any] = {
+        "execution_log": safe_log,
+        "current_case": sanitize_data(current_case),
+    }
+    if endpoint_info:
+        payload["endpoint_definition"] = endpoint_info
+
+    messages: list[dict[str, str]] = [
+        {"role": "system", "content": CASE_HEAL_SYSTEM_PROMPT},
+        {
+            "role": "user",
+            "content": (
+                "请分析以下失败现场与当前用例定义，严格按 JSON Schema 返回自愈评估与补丁：\n\n"
+                + json.dumps(payload, ensure_ascii=False, indent=2)
+            ),
+        },
+    ]
+
+    last_error = ""
+    total_attempts = max_retries + 1
+
+    for attempt in range(1, total_attempts + 1):
+        try:
+            completion = active_client.chat.completions.create(
+                model=model_name,
+                messages=messages,
+                response_format={"type": "json_object"},
+                temperature=0.2,
+            )
+        except OpenAIError as exc:
+            logger.exception("LLM API request failed during case heal attempt %s", attempt)
+            raise AIServiceError(f"调用大模型生成自愈补丁失败：{exc}") from exc
+        except Exception as exc:
+            logger.exception("Unexpected error during case heal attempt %s", attempt)
+            raise AIServiceError(f"AI 用例自愈发生未知错误：{exc}") from exc
+
+        raw_content = ""
+        if completion.choices and completion.choices[0].message:
+            raw_content = completion.choices[0].message.content or ""
+
+        try:
+            parsed_json = json.loads(_strip_json_fences(raw_content))
+            validated = AICaseHealPatch.model_validate(parsed_json)
+            return validated, attempt, model_name
+        except (json.JSONDecodeError, ValidationError, ValueError) as exc:
+            last_error = str(exc)
+            logger.warning(
+                "AI heal patch validation failed on attempt %s/%s: %s",
+                attempt,
+                total_attempts,
+                last_error,
+            )
+            if attempt < total_attempts:
+                messages.append({"role": "assistant", "content": raw_content})
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"你上一次返回的自愈 JSON 未通过校验，错误如下：\n{last_error}\n\n"
+                            "请严格修复上述错误（注意严禁把断言改成 status_code eq 5xx），仅返回纯 JSON 对象。"
+                        ),
+                    }
+                )
+
+    raise AIServiceError(
+        f"AI 自愈补丁在连续 {total_attempts} 次尝试后仍未通过校验。最后一次错误：{last_error}"
+    )

@@ -8,6 +8,7 @@ from app.engine.context import VAR_PATTERN
 from app.models.endpoint import ApiEndpoint
 from app.models.environment import Environment
 from app.models.project import Project
+from app.models.test_case import TestCase
 from app.schemas.ai import (
     AIConfigRead,
     AIGenerateCasesRequest,
@@ -19,6 +20,7 @@ from app.schemas.endpoint import (
     EndpointCreate,
     EndpointRead,
     EndpointUpdate,
+    SwaggerDiffResponse,
     SwaggerImportRequest,
     SwaggerImportResponse,
 )
@@ -30,7 +32,9 @@ from app.services.ai_service import (
     get_safe_ai_config,
     probe_endpoint_sample,
 )
+from app.services.swagger_diff import compute_endpoint_diff
 from app.services.swagger_parser import (
+    ParsedEndpoint,
     extract_document_description,
     load_spec_from_text,
     parse_api_document,
@@ -84,18 +88,10 @@ def create_endpoint(
     return endpoint
 
 
-@router.post(
-    "/api/projects/{project_id}/endpoints/import-swagger",
-    response_model=SwaggerImportResponse,
-    summary="解析 OpenAPI 3.x / Swagger 2.0（JSON/YAML）或 Postman Collection 并批量导入接口",
-)
-def import_swagger_endpoints(
-    project_id: int,
+def _load_and_parse_swagger_payload(
     payload: SwaggerImportRequest,
-    db: Session = Depends(get_db),
-) -> SwaggerImportResponse:
-    _ensure_project_exists(project_id, db)
-
+) -> tuple[dict, list[ParsedEndpoint], str]:
+    """统一加载并解析 OpenAPI / Swagger / Postman 文档（供导入与变更 Diff 复用）。"""
     spec_data = payload.spec
     if spec_data is None and payload.raw_content:
         try:
@@ -128,6 +124,81 @@ def import_swagger_endpoints(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
         ) from exc
+
+    return spec_data or {}, parsed_endpoints, detected_format
+
+
+@router.post(
+    "/api/projects/{project_id}/endpoints/diff-swagger",
+    response_model=SwaggerDiffResponse,
+    summary="预览 OpenAPI / Swagger / Postman 文档变更 Diff 及受影响存量用例（不写入数据库）",
+)
+def diff_swagger_endpoints(
+    project_id: int,
+    payload: SwaggerImportRequest,
+    db: Session = Depends(get_db),
+) -> SwaggerDiffResponse:
+    _ensure_project_exists(project_id, db)
+    _, parsed_endpoints, detected_format = _load_and_parse_swagger_payload(payload)
+
+    existing_rows = list(
+        db.execute(select(ApiEndpoint).where(ApiEndpoint.project_id == project_id))
+        .scalars()
+        .all()
+    )
+    existing_dicts = [
+        {
+            "id": ep.id,
+            "name": ep.name,
+            "method": ep.method,
+            "path": ep.path,
+            "headers_schema": ep.headers_schema or {},
+            "params_schema": ep.params_schema or {},
+            "body_schema": ep.body_schema or {},
+            "description": ep.description,
+        }
+        for ep in existing_rows
+    ]
+
+    case_rows = list(
+        db.execute(
+            select(TestCase)
+            .where(TestCase.project_id == project_id)
+            .order_by(TestCase.order_index.asc(), TestCase.id.asc())
+        )
+        .scalars()
+        .all()
+    )
+    cases_by_ep: dict[int, list[dict]] = {}
+    for tc in case_rows:
+        cases_by_ep.setdefault(tc.endpoint_id, []).append(
+            {
+                "case_id": tc.id,
+                "case_name": tc.name,
+                "category": tc.category,
+            }
+        )
+
+    diff_data = compute_endpoint_diff(
+        existing_endpoints=existing_dicts,
+        incoming_endpoints=parsed_endpoints,
+        cases_by_endpoint_id=cases_by_ep,
+    )
+    return SwaggerDiffResponse(detected_format=detected_format, **diff_data)
+
+
+@router.post(
+    "/api/projects/{project_id}/endpoints/import-swagger",
+    response_model=SwaggerImportResponse,
+    summary="解析 OpenAPI 3.x / Swagger 2.0（JSON/YAML）或 Postman Collection 并批量导入接口",
+)
+def import_swagger_endpoints(
+    project_id: int,
+    payload: SwaggerImportRequest,
+    db: Session = Depends(get_db),
+) -> SwaggerImportResponse:
+    _ensure_project_exists(project_id, db)
+    spec_data, parsed_endpoints, detected_format = _load_and_parse_swagger_payload(payload)
 
     # 若文档带全局说明且当前项目描述为空，自动回填为项目级 AI 规范
     project_description_synced = False

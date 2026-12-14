@@ -60,6 +60,7 @@ class ExecutionTaskSummary(BaseModel):
     duration_ms: int
     created_at: datetime
     finished_at: datetime | None
+    ai_summary: str | None = None
 
 
 class ExecutionTaskDetail(ExecutionTaskSummary):

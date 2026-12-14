@@ -148,3 +148,101 @@ class AIConfigRead(BaseModel):
     available_models: list[str]
     api_key_configured: bool
     api_key_masked: str
+
+
+class FailureClusterRead(BaseModel):
+    """按错误特征自动聚类的失败分组。"""
+
+    fingerprint: str
+    label: str
+    count: int
+    case_names: list[str]
+    log_ids: list[int]
+    sample_error: str
+
+
+class AITaskSummaryRequest(BaseModel):
+    force_refresh: bool = Field(default=False, description="是否忽略缓存强制重新生成任务总结")
+    model: str | None = Field(default=None, max_length=100, description="可选指定本次使用的模型 ID")
+
+
+class AITaskSummaryResponse(BaseModel):
+    task_id: int
+    cached: bool
+    model: str | None = None
+    cascade_suspected: bool = False
+    clusters: list[FailureClusterRead] = Field(default_factory=list)
+    summary: str
+
+
+class AICaseHealPatch(BaseModel):
+    """AI 结构化自愈补丁模型（强校验 + 严禁通过断言 5xx 掩盖后端 Bug）。"""
+
+    can_auto_heal: bool = Field(
+        ...,
+        description="仅当失败源于用例参数/断言过时或字段契约变动时为 true；若属于后端 5xx 故障或真实业务 Bug 必须为 false",
+    )
+    reason: str = Field(..., min_length=1, max_length=1000, description="为何建议或不建议修改用例")
+    patched_request_headers: dict[str, Any] | None = None
+    patched_request_params: dict[str, Any] | None = None
+    patched_request_body: dict[str, Any] | None = None
+    patched_extractors: list[ExtractorRule] | None = None
+    patched_assertions: list[AssertionRule] | None = None
+
+    @model_validator(mode="after")
+    def validate_heal_patch(self) -> "AICaseHealPatch":
+        if self.can_auto_heal:
+            has_patch = any(
+                val is not None
+                for val in (
+                    self.patched_request_headers,
+                    self.patched_request_params,
+                    self.patched_request_body,
+                    self.patched_extractors,
+                    self.patched_assertions,
+                )
+            )
+            if not has_patch:
+                raise ValueError(
+                    "When can_auto_heal is true, at least one patched_* field must be provided"
+                )
+            if self.patched_assertions is not None:
+                if len(self.patched_assertions) == 0:
+                    raise ValueError("patched_assertions cannot be empty")
+                # 防骗绿红线：禁止 AI 把状态码断言改成 5xx 来掩盖服务端崩溃
+                for rule in self.patched_assertions:
+                    if (
+                        rule.type == "status_code"
+                        and rule.operator == "eq"
+                        and isinstance(rule.expected, int)
+                        and not isinstance(rule.expected, bool)
+                        and rule.expected >= 500
+                    ):
+                        raise ValueError(
+                            "Refusing to heal assertion to expect HTTP 5xx; server errors must be reported as bugs (set can_auto_heal=false)"
+                        )
+        return self
+
+
+class AICaseHealRequest(BaseModel):
+    model: str | None = Field(default=None, max_length=100, description="可选指定本次使用的模型 ID")
+
+
+class AICaseHealResponse(BaseModel):
+    log_id: int
+    case_id: int
+    case_name: str
+    model: str
+    attempts: int
+    patch: AICaseHealPatch
+    current_case: dict[str, Any]
+
+
+class ApplyCaseHealRequest(BaseModel):
+    patch: AICaseHealPatch
+
+
+class ApplyCaseHealResponse(BaseModel):
+    case_id: int
+    updated_fields: list[str]
+    message: str

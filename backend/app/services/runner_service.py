@@ -9,11 +9,17 @@ from sqlalchemy.orm import Session
 
 from app.core.database import SessionLocal
 from app.engine.context import RuntimeContext
-from app.engine.executor import CaseExecutor, CaseSpec
+from app.engine.executor import (
+    CaseExecutor,
+    CaseSpec,
+    SuiteSpec,
+    run_suites_concurrently,
+)
 from app.models.endpoint import ApiEndpoint
 from app.models.environment import Environment
 from app.models.execution import ExecutionLog, ExecutionTask
 from app.models.project import Project
+from app.models.suite import SuiteCase, TestSuite
 from app.models.test_case import TestCase
 
 logger = logging.getLogger(__name__)
@@ -253,3 +259,218 @@ def recover_zombie_tasks(db: Session | None = None) -> int:
     finally:
         if own_session:
             session.close()
+
+
+def create_suites_execution_task(
+    db: Session,
+    project_id: int,
+    env_id: int,
+    suite_ids: list[int],
+) -> tuple[ExecutionTask, list[int]]:
+    """校验套件并创建套件并发执行任务（pending），返回 (task, 有序去重 suite_ids)。"""
+    if not db.get(Project, project_id):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Project {project_id} not found",
+        )
+
+    env = db.get(Environment, env_id)
+    if not env or env.project_id != project_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Environment {env_id} not found in project {project_id}",
+        )
+
+    ordered_suite_ids = list(dict.fromkeys(suite_ids))
+    suites = list(
+        db.execute(
+            select(TestSuite).where(
+                TestSuite.project_id == project_id,
+                TestSuite.id.in_(ordered_suite_ids),
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if len(suites) != len(ordered_suite_ids):
+        found = {s.id for s in suites}
+        missing = [sid for sid in ordered_suite_ids if sid not in found]
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Test suites not found in project {project_id}: {missing}",
+        )
+
+    links = list(
+        db.execute(select(SuiteCase).where(SuiteCase.suite_id.in_(ordered_suite_ids)))
+        .scalars()
+        .all()
+    )
+    if not links:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Selected test suites contain no test cases",
+        )
+
+    task = ExecutionTask(
+        project_id=project_id,
+        env_id=env_id,
+        status="pending",
+        trigger_source="suite",
+        total_count=len(links),
+    )
+    db.add(task)
+    db.commit()
+    db.refresh(task)
+    return task, ordered_suite_ids
+
+
+def run_suites_execution_task(
+    task_id: int,
+    suite_ids: list[int],
+    max_concurrency: int = 3,
+) -> None:
+    """BackgroundTasks 套件并发执行入口（严守工程红线：独立创建并关闭 SessionLocal）。"""
+    db = SessionLocal()
+    try:
+        task = db.get(ExecutionTask, task_id)
+        if not task:
+            logger.error("ExecutionTask %s not found in suite background worker", task_id)
+            return
+
+        env = db.get(Environment, task.env_id)
+        if not env:
+            task.status = "failed"
+            task.finished_at = datetime.now()
+            db.commit()
+            return
+
+        task.status = "running"
+        db.commit()
+        task_start = time.perf_counter()
+
+        suites_by_id = {
+            s.id: s
+            for s in db.execute(select(TestSuite).where(TestSuite.id.in_(suite_ids)))
+            .scalars()
+            .all()
+        }
+        links = list(
+            db.execute(
+                select(SuiteCase)
+                .where(SuiteCase.suite_id.in_(suite_ids))
+                .order_by(SuiteCase.order_index.asc(), SuiteCase.id.asc())
+            )
+            .scalars()
+            .all()
+        )
+        case_ids = {link.case_id for link in links}
+        cases_by_id = {
+            c.id: c
+            for c in db.execute(select(TestCase).where(TestCase.id.in_(case_ids)))
+            .scalars()
+            .all()
+        }
+        endpoint_ids = {c.endpoint_id for c in cases_by_id.values()}
+        endpoints_by_id = {
+            ep.id: ep
+            for ep in db.execute(select(ApiEndpoint).where(ApiEndpoint.id.in_(endpoint_ids)))
+            .scalars()
+            .all()
+        }
+
+        links_by_suite: dict[int, list[SuiteCase]] = {sid: [] for sid in suite_ids}
+        for link in links:
+            if link.suite_id in links_by_suite:
+                links_by_suite[link.suite_id].append(link)
+
+        suite_specs: list[SuiteSpec] = []
+        multi_suite = len(suite_ids) > 1
+        for sid in suite_ids:
+            suite = suites_by_id.get(sid)
+            if not suite:
+                continue
+            case_specs: list[CaseSpec] = []
+            for link in links_by_suite.get(sid, []):
+                tc = cases_by_id.get(link.case_id)
+                if not tc:
+                    continue
+                ep = endpoints_by_id.get(tc.endpoint_id)
+                if not ep:
+                    continue
+                display_name = f"[{suite.name}] {tc.name}" if multi_suite else tc.name
+                case_specs.append(
+                    CaseSpec(
+                        case_id=tc.id,
+                        case_name=display_name[:150],
+                        method=ep.method,
+                        path=ep.path,
+                        headers=tc.request_headers or {},
+                        params=tc.request_params or {},
+                        body=tc.request_body if tc.request_body is not None else {},
+                        extractors=tc.extractors or [],
+                        assertions=tc.assertions or [],
+                    )
+                )
+            if case_specs:
+                suite_specs.append(
+                    SuiteSpec(
+                        suite_id=suite.id,
+                        suite_name=suite.name,
+                        cases=case_specs,
+                        suite_vars=suite.variables or {},
+                    )
+                )
+
+        # 所有数据库操作均在主工作线程中完成；引擎并发线程只跑纯 Python HTTP 执行
+        suite_results = run_suites_concurrently(
+            base_url=env.base_url,
+            suites=suite_specs,
+            env_vars=env.variables or {},
+            timeout=10.0,
+            max_concurrency=max_concurrency,
+        )
+
+        passed_count = 0
+        failed_count = 0
+        total_logs = 0
+        for s_res in suite_results:
+            for res in s_res.results:
+                total_logs += 1
+                if res.status == "passed":
+                    passed_count += 1
+                else:
+                    failed_count += 1
+                db.add(
+                    ExecutionLog(
+                        task_id=task.id,
+                        case_id=res.case_id,
+                        case_name=res.case_name,
+                        status=res.status,
+                        request_snapshot=res.request_snapshot,
+                        response_status=res.response_status,
+                        response_time_ms=res.response_time_ms,
+                        response_body=res.response_body,
+                        extracted_vars=res.extracted_vars,
+                        assertion_results=res.assertion_results,
+                        error_message=res.error_message,
+                    )
+                )
+
+        task.total_count = total_logs
+        task.passed_count = passed_count
+        task.failed_count = failed_count
+        task.duration_ms = int((time.perf_counter() - task_start) * 1000)
+        task.status = "completed"
+        task.finished_at = datetime.now()
+        db.commit()
+
+    except Exception:
+        logger.exception("Unhandled error while running Suite ExecutionTask %s", task_id)
+        db.rollback()
+        failed_task = db.get(ExecutionTask, task_id)
+        if failed_task:
+            failed_task.status = "failed"
+            failed_task.finished_at = datetime.now()
+            db.commit()
+    finally:
+        db.close()

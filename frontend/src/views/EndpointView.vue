@@ -244,8 +244,57 @@
         </el-form-item>
       </el-form>
 
+      <!-- OpenAPI 契约变更 Diff 与受影响用例预览区 -->
+      <div v-if="swaggerDiffResult" class="diff-preview-box">
+        <div class="diff-summary-bar">
+          <el-tag type="success" size="small">新增 {{ swaggerDiffResult.summary.added_count }}</el-tag>
+          <el-tag type="warning" size="small">变更 {{ swaggerDiffResult.summary.modified_count }}</el-tag>
+          <el-tag v-if="swaggerDiffResult.summary.breaking_count" type="danger" size="small">
+            破坏性 {{ swaggerDiffResult.summary.breaking_count }}
+          </el-tag>
+          <el-tag type="info" size="small">移除 {{ swaggerDiffResult.summary.removed_count }}</el-tag>
+          <el-tag type="info" effect="plain" size="small">
+            无变化 {{ swaggerDiffResult.summary.unchanged_count }}
+          </el-tag>
+          <span class="diff-impact-tip">
+            受影响存量用例：<strong>{{ swaggerDiffResult.summary.impacted_case_count }}</strong> 条
+          </span>
+        </div>
+
+        <div v-if="swaggerDiffResult.modified.length" class="diff-section">
+          <div class="diff-section-title">变更接口明细</div>
+          <div v-for="item in swaggerDiffResult.modified" :key="`${item.method}-${item.path}`" class="diff-item">
+            <div class="diff-item-head">
+              <el-tag :type="item.breaking ? 'danger' : 'warning'" size="small" effect="light">
+                {{ item.breaking ? '破坏性' : '兼容变更' }}
+              </el-tag>
+              <span class="mono-text">{{ item.method }} {{ item.path }}</span>
+              <span v-if="item.impacted_cases.length" class="muted">
+                影响 {{ item.impacted_cases.length }} 条用例
+              </span>
+            </div>
+            <ul class="diff-change-list">
+              <li v-for="(ch, ci) in item.changes" :key="ci">{{ ch.detail }}</li>
+            </ul>
+          </div>
+        </div>
+
+        <div v-if="swaggerDiffResult.removed.length" class="diff-section">
+          <div class="diff-section-title">新文档中已移除/废弃的存量接口</div>
+          <div v-for="item in swaggerDiffResult.removed" :key="`rm-${item.endpoint_id}`" class="diff-item">
+            <span class="mono-text">{{ item.method }} {{ item.path }}</span>
+            <span class="muted">
+              （{{ item.name }}，关联 {{ item.impacted_cases.length }} 条用例）
+            </span>
+          </div>
+        </div>
+      </div>
+
       <template #footer>
         <el-button @click="swaggerDialogVisible = false">取消</el-button>
+        <el-button :loading="diffing" @click="previewSwaggerDiff">
+          预览变更 Diff
+        </el-button>
         <el-button type="primary" :loading="importing" @click="submitSwaggerImport">
           解析并导入
         </el-button>
@@ -782,6 +831,8 @@ const epForm = reactive({
 const swaggerDialogVisible = ref(false)
 const swaggerTab = ref('file')
 const importing = ref(false)
+const diffing = ref(false)
+const swaggerDiffResult = ref(null)
 const swaggerForm = reactive({
   spec_url: '',
   rawText: '',
@@ -986,6 +1037,7 @@ async function deleteEndpoint(endpointId) {
 
 function openSwaggerDialog() {
   swaggerTab.value = 'file'
+  swaggerDiffResult.value = null
   swaggerDialogVisible.value = true
 }
 
@@ -1016,7 +1068,7 @@ function clearUploadedFile() {
   swaggerForm.fileContent = ''
 }
 
-async function submitSwaggerImport() {
+function buildSwaggerRequestPayload() {
   const payload = {
     path_prefix: swaggerForm.path_prefix.trim() || null,
     overwrite: swaggerForm.overwrite,
@@ -1027,22 +1079,42 @@ async function submitSwaggerImport() {
   if (swaggerTab.value === 'url') {
     if (!swaggerForm.spec_url.trim()) {
       ElMessage.warning('请输入文档 URL 地址')
-      return
+      return null
     }
     payload.spec_url = swaggerForm.spec_url.trim()
   } else if (swaggerTab.value === 'file') {
     if (!swaggerForm.fileContent.trim()) {
       ElMessage.warning('请先选择或拖入 .yaml / .yml / .json 文件')
-      return
+      return null
     }
     payload.raw_content = swaggerForm.fileContent
   } else {
     if (!swaggerForm.rawText.trim()) {
       ElMessage.warning('请粘贴 YAML 或 JSON 接口文档内容')
-      return
+      return null
     }
     payload.raw_content = swaggerForm.rawText
   }
+  return payload
+}
+
+async function previewSwaggerDiff() {
+  const payload = buildSwaggerRequestPayload()
+  if (!payload) return
+  diffing.value = true
+  try {
+    swaggerDiffResult.value = await endpointsApi.diffSwagger(
+      projectState.currentProjectId,
+      payload
+    )
+  } finally {
+    diffing.value = false
+  }
+}
+
+async function submitSwaggerImport() {
+  const payload = buildSwaggerRequestPayload()
+  if (!payload) return
 
   importing.value = true
   try {
@@ -1577,5 +1649,63 @@ async function saveSelectedBatchCases() {
 
 .batch-item-body {
   padding: 6px 2px;
+}
+
+.diff-preview-box {
+  margin-top: 12px;
+  padding: 12px;
+  border: 1px solid #e5e7eb;
+  border-radius: 6px;
+  background: #f9fafb;
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+.diff-summary-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.diff-impact-tip {
+  margin-left: auto;
+  font-size: 12.5px;
+  color: #374151;
+}
+
+.diff-section {
+  margin-top: 8px;
+}
+
+.diff-section-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #111827;
+  margin-bottom: 6px;
+}
+
+.diff-item {
+  padding: 6px 8px;
+  margin-bottom: 6px;
+  background: #ffffff;
+  border: 1px solid #e5e7eb;
+  border-radius: 4px;
+  font-size: 12.5px;
+}
+
+.diff-item-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.diff-change-list {
+  margin: 6px 0 0 18px;
+  padding: 0;
+  color: #4b5563;
+  font-size: 12px;
 }
 </style>

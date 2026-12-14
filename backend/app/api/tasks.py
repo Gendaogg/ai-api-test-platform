@@ -7,7 +7,17 @@ from app.models.endpoint import ApiEndpoint
 from app.models.execution import ExecutionLog, ExecutionTask
 from app.models.project import Project
 from app.models.test_case import TestCase
-from app.schemas.ai import AIDiagnoseRequest, AIDiagnoseResponse
+from app.schemas.ai import (
+    AICaseHealRequest,
+    AICaseHealResponse,
+    AIDiagnoseRequest,
+    AIDiagnoseResponse,
+    AITaskSummaryRequest,
+    AITaskSummaryResponse,
+    ApplyCaseHealRequest,
+    ApplyCaseHealResponse,
+    FailureClusterRead,
+)
 from app.schemas.task import (
     ExecutionLogRead,
     ExecutionTaskDetail,
@@ -15,7 +25,14 @@ from app.schemas.task import (
     TaskRunRequest,
     TaskTriggerResponse,
 )
-from app.services.ai_service import AIConfigError, AIServiceError, diagnose_failed_log
+from app.services.ai_service import (
+    AIConfigError,
+    AIServiceError,
+    cluster_failed_logs,
+    diagnose_failed_log,
+    generate_case_heal_patch,
+    summarize_task_failures,
+)
 from app.services.report_export import build_junit_xml
 from app.services.runner_service import create_execution_task, run_execution_task
 
@@ -251,4 +268,221 @@ def ai_diagnose_execution_log(
         cached=False,
         model=model_name,
         diagnosis=diagnosis,
+    )
+
+
+@router.post(
+    "/api/tasks/{task_id}/ai-summary",
+    response_model=AITaskSummaryResponse,
+    summary="对整次任务的失败日志自动聚类并生成 AI 根因总结（自动落库缓存）",
+)
+def ai_summarize_execution_task(
+    task_id: int,
+    payload: AITaskSummaryRequest | None = Body(default=None),
+    db: Session = Depends(get_db),
+) -> AITaskSummaryResponse:
+    task = db.get(ExecutionTask, task_id)
+    if not task:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Execution task {task_id} not found",
+        )
+
+    logs = list(
+        db.execute(
+            select(ExecutionLog)
+            .where(ExecutionLog.task_id == task_id)
+            .order_by(ExecutionLog.id.asc())
+        )
+        .scalars()
+        .all()
+    )
+    log_dicts = [ExecutionLogRead.model_validate(item).model_dump() for item in logs]
+    clusters, cascade_suspected = cluster_failed_logs(log_dicts)
+    if not clusters:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="该次任务全部用例均通过，无需生成失败聚类总结",
+        )
+
+    req = payload or AITaskSummaryRequest()
+    if task.ai_summary and not req.force_refresh:
+        return AITaskSummaryResponse(
+            task_id=task.id,
+            cached=True,
+            model=None,
+            cascade_suspected=cascade_suspected,
+            clusters=[FailureClusterRead(**c) for c in clusters],
+            summary=task.ai_summary,
+        )
+
+    task_info = {
+        "id": task.id,
+        "total_count": task.total_count,
+        "passed_count": task.passed_count,
+        "failed_count": task.failed_count,
+        "duration_ms": task.duration_ms,
+    }
+    try:
+        summary, clusters, cascade_suspected, model_name = summarize_task_failures(
+            task_info=task_info,
+            logs=log_dicts,
+            model=req.model.strip() if req.model else None,
+        )
+    except AIConfigError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except AIServiceError as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+    task.ai_summary = summary
+    db.commit()
+
+    return AITaskSummaryResponse(
+        task_id=task.id,
+        cached=False,
+        model=model_name,
+        cascade_suspected=cascade_suspected,
+        clusters=[FailureClusterRead(**c) for c in clusters],
+        summary=summary,
+    )
+
+
+@router.post(
+    "/api/logs/{log_id}/ai-heal",
+    response_model=AICaseHealResponse,
+    summary="对单条失败日志生成结构化 AI 用例自愈补丁预览（不直接修改数据库）",
+)
+def ai_heal_failed_log(
+    log_id: int,
+    payload: AICaseHealRequest | None = Body(default=None),
+    db: Session = Depends(get_db),
+) -> AICaseHealResponse:
+    log = db.get(ExecutionLog, log_id)
+    if not log:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Execution log {log_id} not found",
+        )
+    if log.status == "passed":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="该条用例已通过，无需自愈修复",
+        )
+
+    test_case = db.get(TestCase, log.case_id)
+    if not test_case:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Associated test case {log.case_id} no longer exists",
+        )
+
+    endpoint_info = None
+    endpoint = db.get(ApiEndpoint, test_case.endpoint_id)
+    if endpoint:
+        endpoint_info = {
+            "name": endpoint.name,
+            "method": endpoint.method,
+            "path": endpoint.path,
+            "headers_schema": endpoint.headers_schema,
+            "params_schema": endpoint.params_schema,
+            "body_schema": endpoint.body_schema,
+            "description": endpoint.description,
+        }
+
+    current_case = {
+        "id": test_case.id,
+        "name": test_case.name,
+        "category": test_case.category,
+        "request_headers": test_case.request_headers or {},
+        "request_params": test_case.request_params or {},
+        "request_body": test_case.request_body or {},
+        "extractors": test_case.extractors or [],
+        "assertions": test_case.assertions or [],
+    }
+    log_context = {
+        "case_name": log.case_name,
+        "status": log.status,
+        "request_snapshot": log.request_snapshot,
+        "response_status": log.response_status,
+        "response_time_ms": log.response_time_ms,
+        "response_body": log.response_body,
+        "assertion_results": log.assertion_results,
+        "error_message": log.error_message,
+    }
+
+    req = payload or AICaseHealRequest()
+    try:
+        patch, attempts, model_name = generate_case_heal_patch(
+            log_context=log_context,
+            current_case=current_case,
+            endpoint_info=endpoint_info,
+            model=req.model.strip() if req.model else None,
+        )
+    except AIConfigError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except AIServiceError as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+    return AICaseHealResponse(
+        log_id=log.id,
+        case_id=test_case.id,
+        case_name=test_case.name,
+        model=model_name,
+        attempts=attempts,
+        patch=patch,
+        current_case=current_case,
+    )
+
+
+@router.post(
+    "/api/logs/{log_id}/apply-heal",
+    response_model=ApplyCaseHealResponse,
+    summary="人工确认后一键将 AI 自愈补丁应用至对应测试用例",
+)
+def apply_case_heal_patch(
+    log_id: int,
+    payload: ApplyCaseHealRequest,
+    db: Session = Depends(get_db),
+) -> ApplyCaseHealResponse:
+    log = db.get(ExecutionLog, log_id)
+    if not log:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Execution log {log_id} not found",
+        )
+    if not payload.patch.can_auto_heal:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="该补丁标记为不可自动修复（疑似后端真实缺陷），拒绝修改测试用例",
+        )
+
+    test_case = db.get(TestCase, log.case_id)
+    if not test_case:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Associated test case {log.case_id} no longer exists",
+        )
+
+    updated_fields: list[str] = []
+    if payload.patch.patched_request_headers is not None:
+        test_case.request_headers = payload.patch.patched_request_headers
+        updated_fields.append("request_headers")
+    if payload.patch.patched_request_params is not None:
+        test_case.request_params = payload.patch.patched_request_params
+        updated_fields.append("request_params")
+    if payload.patch.patched_request_body is not None:
+        test_case.request_body = payload.patch.patched_request_body
+        updated_fields.append("request_body")
+    if payload.patch.patched_extractors is not None:
+        test_case.extractors = [ext.model_dump() for ext in payload.patch.patched_extractors]
+        updated_fields.append("extractors")
+    if payload.patch.patched_assertions is not None:
+        test_case.assertions = [rule.model_dump() for rule in payload.patch.patched_assertions]
+        updated_fields.append("assertions")
+
+    db.commit()
+    return ApplyCaseHealResponse(
+        case_id=test_case.id,
+        updated_fields=updated_fields,
+        message=f"已成功将自愈补丁应用到用例「{test_case.name}」({', '.join(updated_fields)})",
     )

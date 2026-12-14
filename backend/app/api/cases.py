@@ -1,12 +1,18 @@
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
+from app.engine.lineage import CaseLineageInput, analyze_case_lineage
 from app.models.endpoint import ApiEndpoint
+from app.models.environment import Environment
 from app.models.project import Project
+from app.models.suite import SuiteCase, TestSuite
 from app.models.test_case import TestCase
 from app.schemas.test_case import (
+    ApplyTopologicalOrderRequest,
+    ApplyTopologicalOrderResponse,
+    LineageReportRead,
     TestCaseBatchCreate,
     TestCaseBatchDelete,
     TestCaseBatchDeleteResponse,
@@ -59,6 +65,181 @@ def list_cases(
     # 严格按 order_index ASC, id ASC 排序，保证前置登录等依赖顺序清晰可见
     stmt = stmt.order_by(TestCase.order_index.asc(), TestCase.id.asc())
     return list(db.execute(stmt).scalars().all())
+
+
+def _build_lineage_context(
+    project_id: int,
+    env_id: int | None,
+    suite_id: int | None,
+    db: Session,
+) -> tuple[list[CaseLineageInput], set[str], list[SuiteCase] | None]:
+    if not db.get(Project, project_id):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Project {project_id} not found",
+        )
+
+    env_var_names: set[str] = set()
+    if env_id is not None:
+        env = db.get(Environment, env_id)
+        if not env or env.project_id != project_id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Environment {env_id} not found in project {project_id}",
+            )
+        env_var_names.update(str(k) for k in (env.variables or {}).keys())
+    else:
+        envs = list(
+            db.execute(select(Environment).where(Environment.project_id == project_id))
+            .scalars()
+            .all()
+        )
+        for env_item in envs:
+            env_var_names.update(str(k) for k in (env_item.variables or {}).keys())
+
+    suite_links: list[SuiteCase] | None = None
+    ordered_pairs: list[tuple[TestCase, int]] = []
+
+    if suite_id is not None:
+        suite = db.get(TestSuite, suite_id)
+        if not suite or suite.project_id != project_id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"TestSuite {suite_id} not found in project {project_id}",
+            )
+        env_var_names.update(str(k) for k in (suite.variables or {}).keys())
+        suite_links = list(
+            db.execute(
+                select(SuiteCase)
+                .where(SuiteCase.suite_id == suite_id)
+                .order_by(SuiteCase.order_index.asc(), SuiteCase.id.asc())
+            )
+            .scalars()
+            .all()
+        )
+        case_ids = {link.case_id for link in suite_links}
+        cases_by_id = (
+            {
+                c.id: c
+                for c in db.execute(select(TestCase).where(TestCase.id.in_(case_ids)))
+                .scalars()
+                .all()
+            }
+            if case_ids
+            else {}
+        )
+        for link in suite_links:
+            tc = cases_by_id.get(link.case_id)
+            if tc:
+                ordered_pairs.append((tc, link.order_index))
+    else:
+        cases = list(
+            db.execute(
+                select(TestCase)
+                .where(TestCase.project_id == project_id)
+                .order_by(TestCase.order_index.asc(), TestCase.id.asc())
+            )
+            .scalars()
+            .all()
+        )
+        ordered_pairs = [(c, c.order_index) for c in cases]
+
+    ep_ids = {tc.endpoint_id for tc, _ in ordered_pairs}
+    endpoints_by_id = (
+        {
+            ep.id: ep
+            for ep in db.execute(select(ApiEndpoint).where(ApiEndpoint.id.in_(ep_ids)))
+            .scalars()
+            .all()
+        }
+        if ep_ids
+        else {}
+    )
+
+    inputs = [
+        CaseLineageInput(
+            case_id=tc.id,
+            case_name=tc.name,
+            order_index=ord_idx,
+            path=endpoints_by_id[tc.endpoint_id].path if tc.endpoint_id in endpoints_by_id else "",
+            headers=tc.request_headers or {},
+            params=tc.request_params or {},
+            body=tc.request_body if tc.request_body is not None else {},
+            extractors=tc.extractors or [],
+            assertions=tc.assertions or [],
+        )
+        for tc, ord_idx in ordered_pairs
+    ]
+    return inputs, env_var_names, suite_links
+
+
+@router.get(
+    "/api/projects/{project_id}/cases/lineage",
+    response_model=LineageReportRead,
+    summary="静态分析变量生产-消费血缘图谱、检测断链与乱序并生成拓扑排序建议",
+)
+def get_cases_lineage(
+    project_id: int,
+    env_id: int | None = Query(default=None, description="可选环境 ID"),
+    suite_id: int | None = Query(default=None, description="可选套件 ID"),
+    db: Session = Depends(get_db),
+) -> LineageReportRead:
+    inputs, env_var_names, _ = _build_lineage_context(project_id, env_id, suite_id, db)
+    report = analyze_case_lineage(inputs, env_var_names=env_var_names)
+    return LineageReportRead(**report)
+
+
+@router.post(
+    "/api/projects/{project_id}/cases/apply-topological-order",
+    response_model=ApplyTopologicalOrderResponse,
+    summary="按变量依赖拓扑排序一键重排用例（或套件）执行顺序",
+)
+def apply_cases_topological_order(
+    project_id: int,
+    payload: ApplyTopologicalOrderRequest | None = Body(default=None),
+    db: Session = Depends(get_db),
+) -> ApplyTopologicalOrderResponse:
+    req = payload or ApplyTopologicalOrderRequest()
+    inputs, env_var_names, suite_links = _build_lineage_context(
+        project_id, req.env_id, req.suite_id, db
+    )
+    report = analyze_case_lineage(inputs, env_var_names=env_var_names)
+    if report["has_cycle"]:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="检测到循环变量依赖，请先解除循环后再执行拓扑排序",
+        )
+
+    order_map = {
+        item["case_id"]: item["suggested_order_index"]
+        for item in report["suggested_order"]
+    }
+
+    updated_count = 0
+    if req.suite_id is not None and suite_links is not None:
+        for link in suite_links:
+            new_idx = order_map.get(link.case_id)
+            if new_idx is not None and link.order_index != new_idx:
+                link.order_index = new_idx
+                updated_count += 1
+    else:
+        cases = list(
+            db.execute(select(TestCase).where(TestCase.project_id == project_id))
+            .scalars()
+            .all()
+        )
+        for tc in cases:
+            new_idx = order_map.get(tc.id)
+            if new_idx is not None and tc.order_index != new_idx:
+                tc.order_index = new_idx
+                updated_count += 1
+
+    db.commit()
+    return ApplyTopologicalOrderResponse(
+        updated_count=updated_count,
+        has_cycle=False,
+        suggested_order=report["suggested_order"],
+    )
 
 
 @router.post(

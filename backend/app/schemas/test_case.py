@@ -132,3 +132,61 @@ class TestCaseRead(BaseModel):
     extractors: list[dict[str, Any]]
     assertions: list[dict[str, Any]]
     is_ai_generated: bool
+
+
+class LineageNodeRead(BaseModel):
+    case_id: int
+    case_name: str
+    order_index: int
+    produced_vars: list[str]
+    consumed_vars: list[str]
+
+
+class LineageEdgeRead(BaseModel):
+    from_case_id: int | None
+    from_label: str
+    to_case_id: int
+    to_case_name: str
+    var_name: str
+    status: Literal["ok", "order_violation"]
+
+
+class LineageIssueRead(BaseModel):
+    severity: Literal["error", "warning"]
+    issue_type: Literal["missing_producer", "order_violation", "cycle"]
+    case_id: int
+    case_name: str
+    var_name: str
+    producer_case_id: int | None = None
+    producer_case_name: str | None = None
+    message: str
+
+
+class TopologicalOrderItem(BaseModel):
+    case_id: int
+    case_name: str
+    old_order_index: int
+    suggested_order_index: int
+
+
+class LineageReportRead(BaseModel):
+    env_var_names: list[str]
+    total_cases: int
+    issue_count: int
+    has_cycle: bool
+    needs_reorder: bool
+    nodes: list[LineageNodeRead]
+    edges: list[LineageEdgeRead]
+    issues: list[LineageIssueRead]
+    suggested_order: list[TopologicalOrderItem]
+
+
+class ApplyTopologicalOrderRequest(BaseModel):
+    env_id: int | None = Field(default=None, description="可选指定环境 ID，默认聚合项目全部环境变量名")
+    suite_id: int | None = Field(default=None, description="可选指定套件 ID；传入时仅更新套件内顺序")
+
+
+class ApplyTopologicalOrderResponse(BaseModel):
+    updated_count: int
+    has_cycle: bool
+    suggested_order: list[TopologicalOrderItem]
