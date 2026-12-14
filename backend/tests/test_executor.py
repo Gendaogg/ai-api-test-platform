@@ -283,3 +283,51 @@ def test_assertion_expected_renders_context_variables() -> None:
 
     assert result.status == "passed"
     assert result.assertion_results[1]["rule"]["expected"] == "1@1.com"
+
+
+def test_executor_renders_dynamic_functions_for_idempotent_registration() -> None:
+    """验证执行器渲染 {{$random_email}} 与 {{$hmac_sha256(...)}}，支持可重复注册+链式校验。"""
+    seen_emails: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/users":
+            payload = request.read().decode("utf-8")
+            import json as _json
+
+            body = _json.loads(payload)
+            assert body["email"] not in seen_emails
+            seen_emails.append(body["email"])
+            assert len(request.headers.get("X-Sign", "")) == 64
+            assert isinstance(body["ts"], int)
+            return httpx.Response(
+                status_code=201,
+                json={"id": f"u-{len(seen_emails)}", "email": body["email"]},
+            )
+        return httpx.Response(status_code=404)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        ctx = RuntimeContext({"api_secret": "s3cr3t", "app_id": "demo"})
+        executor = CaseExecutor(base_url="http://mock.local", context=ctx, client=client)
+        spec = CaseSpec(
+            case_id=50,
+            case_name="动态邮箱防 409 重复注册",
+            method="POST",
+            path="/api/users",
+            headers={"X-Sign": "{{$hmac_sha256(api_secret, app_id)}}"},
+            body={"email": "{{$random_email}}", "ts": "{{$timestamp}}"},
+            extractors=[{"var_name": "created_email", "source": "body", "expression": "$.email"}],
+            assertions=[
+                {"type": "status_code", "operator": "eq", "expected": 201},
+                {"type": "jsonpath", "expression": "$.email", "operator": "exists", "expected": True},
+            ],
+        )
+
+        # 连续执行两次均通过且生成不同邮箱，验证回归幂等性
+        res1 = executor.run_case(spec)
+        res2 = executor.run_case(spec)
+
+    assert res1.status == "passed"
+    assert res2.status == "passed"
+    assert len(seen_emails) == 2
+    assert seen_emails[0] != seen_emails[1]
+    assert res2.extracted_vars["created_email"] == seen_emails[1]

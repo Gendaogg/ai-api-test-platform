@@ -225,7 +225,8 @@
         </el-row>
 
         <el-divider content-position="left">
-          请求参数（支持 <span v-pre>{{token}}</span> 变量占位符）
+          请求参数（支持 <span v-pre>{{token}}</span> 变量与
+          <span v-pre>{{$random_email}} / {{$timestamp}} / {{$uuid_short}}</span> 动态函数）
         </el-divider>
 
         <el-form-item label="Headers">

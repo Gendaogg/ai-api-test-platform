@@ -57,8 +57,9 @@ CASE_GENERATION_SYSTEM_PROMPT = """你是一名资深测试开发工程师（SDE
    - 对于 `id`、`role`、`name`、`created_at` 等依赖数据库真实状态的返回字段，应使用 `exists`（`expected: true`），**禁止拿 Schema 示例默认值（如枚举首项 `"ROOT"`）写死 `eq`**；只有本次请求入参明确传入的字段（如刚提交的 `email` 或新建的 `name`）才适合用 `eq` 校验。
    - 查询列表接口（返回数组）在未确保一定有数据时，不要强行断言 `$.[0].id exists`，只断言 `status_code` 和 `response_time` 即可。
    - 边界用例只针对文档明确写出的约束（`required` / `minLength` / `maxLength` / `format` / `enum`），禁止编造文档未声明的规则（如自创“不能包含大写字母”）。
-6. **跨接口变量名强制对齐（极其重要）**：
-   - 若输入提供了 `available_env_vars`，引用环境测试账号或全局变量时**必须严格使用其中真实存在的变量名**（如 `{{email}}`、`{{password}}`），严禁编造不存在的变量名（如 `{{global_test_email}}`）；注意只有登录/鉴权接口才使用环境里的已有账号，**「创建/注册新用户」的正向用例必须使用新的不重复邮箱（如 `autotest_user01@example.com`）**，避免撞 409 冲突！
+6. **跨接口变量名强制对齐与动态防冲突函数（极其重要）**：
+   - 若输入提供了 `available_env_vars`，引用环境测试账号或全局变量时**必须严格使用其中真实存在的变量名**（如 `{{email}}`、`{{password}}`），严禁编造不存在的变量名（如 `{{global_test_email}}`）；注意只有登录/鉴权接口才使用环境里的已有账号，**「创建/注册新资源」的正向用例请优先使用引擎内置动态函数生成唯一值**（如 `{{$random_email}}`、`org_{{$uuid_short}}`、`{{$timestamp}}`、`{{$random_int(1000,9999)}}`、`{{$random_phone}}`），彻底避免多次回归撞 409 冲突！
+   - **动态函数断言约束**：由于内置动态函数每次渲染都会生成新值，**严禁在 `assertions.expected` 中直接写 `{{$random_email}}` 等动态函数做 `eq` 断言**（应使用 `exists` 断言或先提取返回字段供下游校验）。
    - 若输入提供了 `project_path_vars`（项目接口路径中实际使用的路径占位符，如 `["oid", "uid"]`），则上游创建/查询接口提取资源 ID 时**必须优先使用匹配的变量名**（如组织 ID 提取为 `oid`、用户 ID 提取为 `uid`），不要另起 `org_id` / `user_id` 导致下游 `{{oid}}` / `{{uid}}` 无法渲染！
 
 【字段 Schema 严格规范】

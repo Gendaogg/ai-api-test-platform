@@ -1,8 +1,15 @@
 import re
 from typing import Any
 
-# 匹配 {{变量名}}，允许大括号里面带空格，例如 {{token}} 或 {{ token }}
+from app.engine.functions import evaluate_builtin_function
+
+# 匹配纯变量名 {{变量名}}（保留导出，供路径变量扫描等既有逻辑复用）
 VAR_PATTERN = re.compile(r"\{\{\s*([a-zA-Z0-9_]+)\s*\}\}")
+
+# 匹配渲染占位符：支持普通变量 {{token}} 与内置动态函数 {{$timestamp}} / {{$random_int(1, 100)}}
+PLACEHOLDER_PATTERN = re.compile(
+    r"\{\{\s*([a-zA-Z0-9_]+|\$[a-zA-Z0-9_]+(?:\([^}]*\))?)\s*\}\}"
+)
 
 
 class RuntimeContext:
@@ -48,23 +55,34 @@ class RuntimeContext:
             return [self.render(item) for item in data]
         return data
 
-    # ---------- 第 3 块：正则替换单个字符串 ----------
+    # ---------- 第 3 块：正则替换单个字符串（变量 + 内置动态函数） ----------
+
+    def _lookup_var(self, name: str) -> tuple[bool, Any]:
+        if self.has(name):
+            return True, self.get(name)
+        return False, None
+
+    def _resolve_expression(self, expr: str) -> tuple[bool, Any]:
+        """以 $ 开头视为内置动态函数，否则按 runtime_vars > env_vars 查找变量。"""
+        if expr.startswith("$"):
+            return evaluate_builtin_function(expr, resolver=self._lookup_var)
+        return self._lookup_var(expr)
 
     def _render_str(self, text: str) -> Any:
-        """纯占位符保留原类型，嵌入式占位符转字符串拼接。"""
-        # 情况 1：整个字符串就是一个变量，例如 "{{uid}}"
-        full_match = VAR_PATTERN.fullmatch(text)
+        """纯占位符保留原类型（如 int/bool），嵌入式占位符转字符串拼接。"""
+        # 情况 1：整个字符串就是一个占位符，例如 "{{uid}}" 或 "{{$timestamp}}"
+        full_match = PLACEHOLDER_PATTERN.fullmatch(text)
         if full_match:
-            var_name = full_match.group(1)
-            if self.has(var_name):
-                return self.get(var_name)
+            found, value = self._resolve_expression(full_match.group(1))
+            if found:
+                return value
             return text
 
-        # 情况 2：变量嵌在字符串里面，例如 "Bearer {{token}}"
+        # 情况 2：占位符嵌在字符串里面，例如 "Bearer {{token}}" 或 "user_{{$uuid_short}}"
         def _replace(match: re.Match[str]) -> str:
-            var_name = match.group(1)
-            if self.has(var_name):
-                return str(self.get(var_name))
-            return match.group(0)  # 找不到变量就原样保留 "{{xxx}}"
+            found, value = self._resolve_expression(match.group(1))
+            if found:
+                return str(value)
+            return match.group(0)  # 找不到变量或函数调用非法时原样保留
 
-        return VAR_PATTERN.sub(_replace, text)
+        return PLACEHOLDER_PATTERN.sub(_replace, text)

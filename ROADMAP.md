@@ -126,3 +126,42 @@
   - **目标文件**：`.github/workflows/ci.yml`、`README.md`
   - **动手步骤**：配置 Push/PR 自动运行后端 `pytest` 单元测试；整理项目架构图、本地/Docker 启动说明、以及你在开发过程中真实遇到并解决的 2~3 个排错记录。
   - **验收标准**：推送到 GitHub 后 Actions 绿灯通过。
+
+---
+
+## 阶段 6：V2.0 引擎与安全底座增强（P0）
+
+- [x] **6.1 执行引擎内置动态函数 (`{{$uuid}}` / `{{$timestamp}}` / `{{$random_email}}` / 签名函数)**
+  - **目标文件**：`backend/app/engine/functions.py`、`backend/app/engine/context.py`、`backend/app/services/ai_service.py`、`backend/tests/test_context.py`
+  - **动手步骤**：基于白名单注册表实现纯 Python 动态函数（严禁 `eval`），在 `RuntimeContext` 中支持纯占位符类型保留（如 `int`）与嵌入拼接，支持引用上下文变量作为函数参数（如 `{{$md5(password)}}`），同步升级 AI 生成 Prompt 告别注册用例 409 冲突。
+  - **验收标准**：`pytest backend/tests/test_context.py` 覆盖无参/带参/上下文传参/引号逗号/非法函数兜底全绿。
+  - **面试要点**：动态函数解析为什么严禁使用 `eval()`？如何保证动态生成的值既支持类型保留又不污染原有变量语法？
+
+- [ ] **6.2 执行引擎多维断言扩充（`header` / `cookie` / `json_schema` + `in` / `regex` / `length_*`）**
+  - **目标文件**：`backend/app/engine/assertion.py`、`backend/app/schemas/test_case.py`、`backend/app/services/ai_service.py`、`frontend/src/views/CaseSuiteView.vue`、`backend/tests/test_assertion.py`
+  - **动手步骤**：扩展断言类型与操作符，升级前端用例抽屉可视化配置与后端 Schema 校验，补齐单测。
+
+- [ ] **6.3 敏感信息脱敏（快照与 AI 诊断打码）与僵尸任务启动自愈**
+  - **目标文件**：`backend/app/engine/sanitizer.py`、`backend/app/engine/executor.py`、`backend/app/services/ai_service.py`、`backend/app/main.py`、`backend/tests/test_sanitizer.py`
+  - **动手步骤**：对 `Authorization`/`Cookie`/`password`/`token` 等敏感字段在落库快照和外发大模型前自动脱敏；在 `lifespan` 启动时自动修复容器重启遗留的 `pending`/`running` 僵尸任务。
+
+- [ ] **6.4 报告研发协同升级（失败请求一键复制 `cURL` + JUnit XML 导出接口）**
+  - **目标文件**：`backend/app/api/tasks.py`、`frontend/src/views/ReportView.vue`、`backend/tests/test_report_export.py`
+  - **动手步骤**：提供 JUnit XML 导出供 CI/CD 原生展示；报告页支持单条请求快照一键复制为可执行 `curl` 命令。
+
+---
+
+## 阶段 7：V2.0 架构深度与 AI 进阶（P1）
+
+- [ ] **7.1 测试套件（TestSuite）分层、上下文隔离与套件级并发执行**
+- [ ] **7.2 变量血缘图谱与断链静态检查（DAG 自动拓扑排序）**
+- [ ] **7.3 OpenAPI 变更 Diff 影响面分析与增量同步**
+- [ ] **7.4 AI 任务级失败聚类摘要与用例自愈 Patch**
+
+---
+
+## 阶段 8：V2.0 平台治理与 CI/CD 闭环（P2）
+
+- [ ] **8.1 轻量定时巡检（APScheduler）与飞书/钉钉告警推送**
+- [ ] **8.2 质量效能大盘（覆盖率/通过率/耗时趋势）与历史报告 Diff**
+- [ ] **8.3 JWT 登录鉴权、访客限流、SSRF 防护与 Alembic 数据库迁移**
