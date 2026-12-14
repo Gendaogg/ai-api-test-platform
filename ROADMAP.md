@@ -137,7 +137,7 @@
   - **验收标准**：`pytest backend/tests/test_context.py` 覆盖无参/带参/上下文传参/引号逗号/非法函数兜底全绿。
   - **面试要点**：动态函数解析为什么严禁使用 `eval()`？如何保证动态生成的值既支持类型保留又不污染原有变量语法？
 
-- [ ] **6.2 执行引擎多维断言扩充（`header` / `cookie` / `json_schema` + `in` / `regex` / `length_*`）**
+- [x] **6.2 执行引擎多维断言扩充（`header` / `cookie` / `json_schema` + `in` / `regex` / `length_*`）**
   - **目标文件**：`backend/app/engine/assertion.py`、`backend/app/schemas/test_case.py`、`backend/app/services/ai_service.py`、`frontend/src/views/CaseSuiteView.vue`、`backend/tests/test_assertion.py`
   - **动手步骤**：扩展断言类型与操作符，升级前端用例抽屉可视化配置与后端 Schema 校验，补齐单测。
 

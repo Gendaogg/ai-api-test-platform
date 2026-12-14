@@ -1,4 +1,8 @@
+import pytest
+from pydantic import ValidationError
+
 from app.engine.assertion import all_assertions_passed, evaluate_assertions
+from app.schemas.test_case import AssertionRule
 
 
 def _sample_response() -> dict:
@@ -142,3 +146,147 @@ def test_all_assertions_passed_helper() -> None:
     )
     assert all_assertions_passed(passed_results) is True
     assert all_assertions_passed(evaluate_assertions(resp, [])) is True
+
+
+def test_header_and_cookie_assertions() -> None:
+    """覆盖 header（大小写不敏感 + 多条 Set-Cookie 合并）与 cookie 断言。"""
+    resp = {
+        "status_code": 200,
+        "headers": {
+            "Content-Type": "application/json; charset=utf-8",
+            "X-Trace-Id": "trace-9527",
+        },
+        "set_cookie_headers": [
+            "SESSION_ID=sess_abc123; Path=/; HttpOnly; Secure",
+            "theme=dark; Path=/",
+        ],
+        "cookies": {"theme": "dark"},
+        "response_time_ms": 60,
+        "body": {"ok": True},
+    }
+    rules = [
+        {"type": "header", "expression": "content-type", "operator": "contains", "expected": "application/json"},
+        {"type": "header", "expression": "X-Trace-Id", "operator": "regex", "expected": r"^trace-\d+$"},
+        {"type": "header", "expression": "Set-Cookie", "operator": "contains", "expected": "HttpOnly"},
+        {"type": "header", "expression": "X-Missing", "operator": "exists", "expected": False},
+        {"type": "header", "expression": "", "operator": "exists", "expected": False},
+        {"type": "cookie", "expression": "SESSION_ID", "operator": "eq", "expected": "sess_abc123"},
+        {"type": "cookie", "expression": "SESSION_ID", "operator": "exists", "expected": True},
+        {"type": "cookie", "expression": "NO_SUCH_COOKIE", "operator": "exists", "expected": False},
+        {"type": "cookie", "expression": "NO_SUCH_COOKIE", "operator": "eq", "expected": "x"},
+    ]
+
+    results = evaluate_assertions(resp, rules)
+
+    assert [r["passed"] for r in results] == [True, True, True, True, False, True, True, True, False]
+    assert "Header name expression is empty" in results[4]["message"]
+
+
+def test_in_regex_and_length_operators() -> None:
+    """覆盖 in（严格 bool 隔离）、regex（含非法正则兜底）与 length_eq/gt/lt。"""
+    resp = _sample_response()
+    rules = [
+        # in 操作符正向与严格类型反向
+        {"type": "status_code", "operator": "in", "expected": [200, 201]},
+        {"type": "jsonpath", "expression": "$.data.roles[0]", "operator": "in", "expected": ["user", "admin"]},
+        {"type": "jsonpath", "expression": "$.data.is_vip", "operator": "in", "expected": [1, 2]},
+        {"type": "jsonpath", "expression": "$.code", "operator": "in", "expected": [False, True]},
+        {"type": "jsonpath", "expression": "$.message", "operator": "in", "expected": "login success"},
+        # regex 操作符正向、反向、非字符串、坏正则
+        {"type": "jsonpath", "expression": "$.data.token", "operator": "regex", "expected": r"^tok_\d{3}$"},
+        {"type": "jsonpath", "expression": "$.data.token", "operator": "regex", "expected": r"^jwt_"},
+        {"type": "jsonpath", "expression": "$.data.score", "operator": "regex", "expected": r"\d+"},
+        {"type": "jsonpath", "expression": "$.message", "operator": "regex", "expected": "[unclosed"},
+        # length_* 对 list / str / dict 与非法类型兜底
+        {"type": "jsonpath", "expression": "$.data.roles", "operator": "length_eq", "expected": 2},
+        {"type": "jsonpath", "expression": "$.data.token", "operator": "length_gt", "expected": 3},
+        {"type": "jsonpath", "expression": "$.data", "operator": "length_lt", "expected": 10},
+        {"type": "jsonpath", "expression": "$.data.roles", "operator": "length_gt", "expected": 5},
+        {"type": "jsonpath", "expression": "$.data.score", "operator": "length_eq", "expected": 2},
+        {"type": "jsonpath", "expression": "$.data.roles", "operator": "length_eq", "expected": True},
+    ]
+
+    results = evaluate_assertions(resp, rules)
+
+    assert [r["passed"] for r in results] == [
+        True, True, False, False, False,
+        True, False, False, False,
+        True, True, True, False, False, False,
+    ]
+    assert "Invalid regex pattern" in results[8]["message"]
+
+
+def test_json_schema_assertion_full_body_subtree_and_errors() -> None:
+    """覆盖 json_schema 整包/子树契约校验、严格类型校验及非法 Schema 兜底。"""
+    resp = _sample_response()
+    full_schema = {
+        "type": "object",
+        "required": ["code", "message", "data"],
+        "properties": {
+            "code": {"type": "integer"},
+            "message": {"type": "string", "minLength": 1},
+            "data": {
+                "type": "object",
+                "required": ["token", "roles", "score"],
+                "properties": {
+                    "token": {"type": "string"},
+                    "is_vip": {"type": "boolean"},
+                    "roles": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+                    "score": {"type": "integer", "minimum": 0, "maximum": 100},
+                },
+            },
+        },
+    }
+    wrong_type_schema = {
+        "type": "object",
+        "required": ["is_vip", "score"],
+        "properties": {
+            "is_vip": {"type": "integer"},  # bool 不能通过 integer 校验
+            "score": {"type": "string"},
+        },
+    }
+    rules = [
+        {"type": "json_schema", "expression": None, "operator": "schema", "expected": full_schema},
+        {"type": "json_schema", "expression": "$", "operator": "eq", "expected": full_schema},
+        {
+            "type": "jsonpath",
+            "expression": "$.data",
+            "operator": "schema",
+            "expected": {"type": "object", "required": ["token"], "properties": {"token": {"type": "string"}}},
+        },
+        {"type": "json_schema", "expression": "$.data", "operator": "schema", "expected": wrong_type_schema},
+        {"type": "json_schema", "operator": "schema", "expected": {"type": "not_a_valid_type"}},
+        {"type": "json_schema", "operator": "schema", "expected": ["not", "an", "object"]},
+    ]
+
+    results = evaluate_assertions(resp, rules)
+
+    assert [r["passed"] for r in results] == [True, True, True, False, False, False]
+    assert "Schema validation failed (2 error(s))" in results[3]["message"]
+    assert "$.is_vip" in results[3]["message"]
+    assert "Invalid JSON Schema definition" in results[4]["message"]
+
+
+def test_assertion_rule_pydantic_schema_validation() -> None:
+    """验证 Pydantic AssertionRule 对新维度、新操作符与 {{var}} 占位符的强校验。"""
+    valid_rules = [
+        {"type": "status_code", "operator": "in", "expected": [200, 201]},
+        {"type": "header", "expression": "Content-Type", "operator": "contains", "expected": "json"},
+        {"type": "cookie", "expression": "SESSION_ID", "operator": "exists", "expected": True},
+        {"type": "json_schema", "operator": "schema", "expected": {"type": "object"}},
+        {"type": "jsonpath", "expression": "$.items", "operator": "length_gt", "expected": "{{min_len}}"},
+    ]
+    for raw in valid_rules:
+        assert AssertionRule.model_validate(raw)
+
+    invalid_rules = [
+        {"type": "header", "operator": "exists", "expected": True},
+        {"type": "cookie", "expression": "   ", "operator": "exists", "expected": True},
+        {"type": "json_schema", "operator": "schema", "expected": "not_a_dict"},
+        {"type": "status_code", "operator": "in", "expected": []},
+        {"type": "jsonpath", "expression": "$.items", "operator": "length_eq", "expected": -1},
+        {"type": "jsonpath", "expression": "$.items", "operator": "length_eq", "expected": True},
+    ]
+    for raw in invalid_rules:
+        with pytest.raises(ValidationError):
+            AssertionRule.model_validate(raw)

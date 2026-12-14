@@ -54,8 +54,8 @@ CASE_GENERATION_SYSTEM_PROMPT = """你是一名资深测试开发工程师（SDE
    - 异常状态码必须优先选用接口「【预期响应】」中实际列出的状态码（例如文档仅列了 401 而未列 400 时，异常用例应断言 401，不要硬猜 400）；
    - 除非文档的「【预期响应】」或探针中明确给出了该 4xx/5xx 状态码的 JSON 响应体结构，否则异常用例**只能断言 `status_code` 和 `response_time`**，严禁臆造 `$.error`、`$.message`、`$.status`、`$.timestamp` 或对报错文案做脆弱的子串 `contains` 断言！
 5. **不把 Schema 示例/枚举首项当真实值硬编码 `eq`**：
-   - 对于 `id`、`role`、`name`、`created_at` 等依赖数据库真实状态的返回字段，应使用 `exists`（`expected: true`），**禁止拿 Schema 示例默认值（如枚举首项 `"ROOT"`）写死 `eq`**；只有本次请求入参明确传入的字段（如刚提交的 `email` 或新建的 `name`）才适合用 `eq` 校验。
-   - 查询列表接口（返回数组）在未确保一定有数据时，不要强行断言 `$.[0].id exists`，只断言 `status_code` 和 `response_time` 即可。
+   - 对于 `id`、`name`、`created_at` 等依赖数据库真实状态的返回字段，应使用 `exists`（`expected: true`）；对于文档明确给出枚举集合的字段（如 `role` 枚举 `["ADMIN", "USER", "ROOT"]`），优先使用 `in` 操作符校验其落在合法枚举内，**禁止拿枚举首项（如 `"ROOT"`）写死 `eq`**；只有本次请求入参明确传入的字段才适合用 `eq` 校验。
+   - 查询列表接口（返回数组）在未确保一定有数据时，不要强行断言 `$.[0].id exists`，可断言 `status_code`、`response_time` 或在确认有数据时使用 `length_gt`。
    - 边界用例只针对文档明确写出的约束（`required` / `minLength` / `maxLength` / `format` / `enum`），禁止编造文档未声明的规则（如自创“不能包含大写字母”）。
 6. **跨接口变量名强制对齐与动态防冲突函数（极其重要）**：
    - 若输入提供了 `available_env_vars`，引用环境测试账号或全局变量时**必须严格使用其中真实存在的变量名**（如 `{{email}}`、`{{password}}`），严禁编造不存在的变量名（如 `{{global_test_email}}`）；注意只有登录/鉴权接口才使用环境里的已有账号，**「创建/注册新资源」的正向用例请优先使用引擎内置动态函数生成唯一值**（如 `{{$random_email}}`、`org_{{$uuid_short}}`、`{{$timestamp}}`、`{{$random_int(1000,9999)}}`、`{{$random_phone}}`），彻底避免多次回归撞 409 冲突！
@@ -72,8 +72,11 @@ CASE_GENERATION_SYSTEM_PROMPT = """你是一名资深测试开发工程师（SDE
 - "request_body": JSON 对象（字典），JSON 请求体，GET/DELETE 请求请填 {}
 - "extractors": 数组，元素格式为 {"var_name": "<变量名>", "source": "body|header|cookie|status_code", "expression": "<JSONPath/Header名/Cookie名>"}，无则 []
 - "assertions": 非空数组（至少 1 条），元素格式为：
-  - {"type": "status_code", "operator": "eq|neq|lt|gt", "expected": 200}
-  - {"type": "jsonpath", "expression": "<真实存在的JSONPath>", "operator": "eq|neq|contains|exists|lt|gt", "expected": "<期望值；注意 operator 为 exists 时请填布尔值 true，不要填字符串 ''>"}
+  - {"type": "status_code", "operator": "eq|neq|lt|gt|in", "expected": 200}（`in` 时 expected 为状态码数组如 `[200, 201]`）
+  - {"type": "jsonpath", "expression": "<真实存在的JSONPath>", "operator": "eq|neq|contains|exists|lt|gt|in|regex|length_eq|length_gt|length_lt|schema", "expected": "<期望值；exists 时填 true；in 时填非空数组；length_* 时填非负整数；schema 时填 JSON Schema 对象>"}
+  - {"type": "header", "expression": "<响应头名，如 Content-Type 或 Set-Cookie>", "operator": "eq|neq|contains|exists|regex|in", "expected": "<期望值>"}
+  - {"type": "cookie", "expression": "<Cookie名，如 SESSION_ID>", "operator": "eq|neq|contains|exists|regex|in", "expected": "<期望值>"}
+  - {"type": "json_schema", "expression": "<可选JSONPath，留空校验整个响应体>", "operator": "schema", "expected": {"type": "object", "required": ["id"]}}
   - {"type": "response_time", "operator": "lt|gt", "expected": 1000}
 
 严禁使用上述枚举值之外的 category / source / type / operator！"""

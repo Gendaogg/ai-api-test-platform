@@ -1,8 +1,36 @@
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 CaseCategory = Literal["functional", "boundary", "security"]
+
+AssertionType = Literal[
+    "status_code",
+    "jsonpath",
+    "response_time",
+    "header",
+    "cookie",
+    "json_schema",
+]
+
+AssertionOperator = Literal[
+    "eq",
+    "neq",
+    "contains",
+    "exists",
+    "lt",
+    "gt",
+    "in",
+    "regex",
+    "length_eq",
+    "length_gt",
+    "length_lt",
+    "schema",
+]
+
+
+def _is_placeholder_str(value: Any) -> bool:
+    return isinstance(value, str) and "{{" in value and "}}" in value
 
 
 class ExtractorRule(BaseModel):
@@ -14,14 +42,40 @@ class ExtractorRule(BaseModel):
 
 
 class AssertionRule(BaseModel):
-    type: Literal["status_code", "jsonpath", "response_time"] = Field(
-        ..., description="断言维度"
+    type: AssertionType = Field(..., description="断言维度")
+    operator: AssertionOperator = Field(..., description="比较操作符")
+    expression: str | None = Field(
+        default=None,
+        description="jsonpath/header/cookie 必填；json_schema 可选（留空校验整个响应体）",
     )
-    operator: Literal["eq", "neq", "contains", "exists", "lt", "gt"] = Field(
-        ..., description="比较操作符"
-    )
-    expression: str | None = Field(default=None, description="jsonpath 类型必填")
     expected: Any = Field(default=None, description="期望值")
+
+    @model_validator(mode="after")
+    def validate_rule_semantics(self) -> "AssertionRule":
+        if self.type in ("jsonpath", "header", "cookie"):
+            if not self.expression or not self.expression.strip():
+                raise ValueError(f"Assertion type '{self.type}' requires a non-empty expression")
+
+        if self.type == "json_schema" and self.operator not in ("schema", "eq"):
+            raise ValueError("Assertion type 'json_schema' must use operator 'schema'")
+
+        if not _is_placeholder_str(self.expected):
+            if self.type == "json_schema" or self.operator == "schema":
+                if not isinstance(self.expected, dict):
+                    raise ValueError("JSON Schema assertion requires 'expected' to be a JSON object")
+            elif self.operator == "in":
+                if not isinstance(self.expected, list) or len(self.expected) == 0:
+                    raise ValueError("Operator 'in' requires 'expected' to be a non-empty list")
+            elif self.operator == "regex":
+                if not isinstance(self.expected, str) or not self.expected.strip():
+                    raise ValueError("Operator 'regex' requires 'expected' to be a non-empty regex string")
+            elif self.operator in ("length_eq", "length_gt", "length_lt"):
+                if isinstance(self.expected, bool) or not isinstance(self.expected, int) or self.expected < 0:
+                    raise ValueError(
+                        f"Operator '{self.operator}' requires 'expected' to be a non-negative integer"
+                    )
+
+        return self
 
 
 class TestCaseCreate(BaseModel):

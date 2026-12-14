@@ -9,3 +9,4 @@ openai
 pymysql
 cryptography
 pyyaml
+jsonschema

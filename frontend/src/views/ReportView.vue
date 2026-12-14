@@ -380,7 +380,12 @@ function calcPassRate(task) {
 function formatRule(rule) {
   if (!rule) return '-'
   const target = rule.expression ? `${rule.type}(${rule.expression})` : rule.type
-  const expected = rule.expected === undefined ? '' : ` ${JSON.stringify(rule.expected)}`
+  let expected = ''
+  if (rule.expected !== undefined) {
+    const serialized = JSON.stringify(rule.expected)
+    expected =
+      serialized.length > 120 ? ` ${serialized.slice(0, 120)}...` : ` ${serialized}`
+  }
   return `${target} ${rule.operator}${expected}`
 }
 

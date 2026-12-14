@@ -270,28 +270,41 @@
 
         <div class="rule-section">
           <div v-for="(rule, idx) in caseForm.assertions" :key="idx" class="rule-row">
-            <el-select v-model="rule.type" style="width: 135px">
+            <el-select
+              v-model="rule.type"
+              style="width: 135px"
+              @change="handleAssertionTypeChange(rule)"
+            >
               <el-option label="status_code" value="status_code" />
               <el-option label="jsonpath" value="jsonpath" />
+              <el-option label="header" value="header" />
+              <el-option label="cookie" value="cookie" />
+              <el-option label="json_schema" value="json_schema" />
               <el-option label="response_time" value="response_time" />
             </el-select>
             <el-input
               v-model="rule.expression"
-              placeholder="JSONPath（如 $.code）"
-              :disabled="rule.type !== 'jsonpath'"
+              :placeholder="assertionExpressionPlaceholder(rule.type)"
+              :disabled="!assertionNeedsExpression(rule.type)"
               style="width: 185px"
             />
-            <el-select v-model="rule.operator" style="width: 105px">
+            <el-select v-model="rule.operator" style="width: 120px">
               <el-option label="eq (==)" value="eq" />
               <el-option label="neq (!=)" value="neq" />
               <el-option label="contains" value="contains" />
               <el-option label="exists" value="exists" />
+              <el-option label="in (枚举)" value="in" />
+              <el-option label="regex (正则)" value="regex" />
               <el-option label="lt (<)" value="lt" />
               <el-option label="gt (>)" value="gt" />
+              <el-option label="length_eq" value="length_eq" />
+              <el-option label="length_gt" value="length_gt" />
+              <el-option label="length_lt" value="length_lt" />
+              <el-option label="schema (契约)" value="schema" />
             </el-select>
             <el-input
               v-model="rule.expectedText"
-              placeholder="期望值（如 200 / 0 / true）"
+              :placeholder="assertionExpectedPlaceholder(rule)"
             />
             <el-button type="danger" plain @click="caseForm.assertions.splice(idx, 1)">
               移除
@@ -457,16 +470,90 @@ function handleSelectionChange(rows) {
   selectedCaseIds.value = rows.map((r) => r.id)
 }
 
-function parseExpectedValue(text, operator) {
-  const raw = String(text ?? '').trim()
-  if (raw === '') {
-    return operator === 'exists' ? true : ''
+function assertionNeedsExpression(type) {
+  return ['jsonpath', 'header', 'cookie', 'json_schema'].includes(type)
+}
+
+function assertionExpressionPlaceholder(type) {
+  const map = {
+    jsonpath: 'JSONPath（如 $.code）',
+    header: 'Header 名（如 Content-Type）',
+    cookie: 'Cookie 名（如 SESSION_ID）',
+    json_schema: '可选 JSONPath（留空验整包）',
   }
-  if (raw === 'true') return true
-  if (raw === 'false') return false
-  if (raw === 'null') return null
-  if (/^-?\d+(\.\d+)?$/.test(raw)) return Number(raw)
-  return raw
+  return map[type] || '无需填写'
+}
+
+function assertionExpectedPlaceholder(rule) {
+  if (rule.type === 'json_schema' || rule.operator === 'schema') {
+    return 'JSON Schema 对象，如 {"type":"object","required":["id"]}'
+  }
+  if (rule.operator === 'in') return 'JSON 数组，如 [200, 201] 或 ["ADMIN","USER"]'
+  if (rule.operator === 'regex') return '正则表达式，如 ^138\\d{8}$'
+  if (['length_eq', 'length_gt', 'length_lt'].includes(rule.operator)) return '非负整数，如 1'
+  if (rule.operator === 'exists') return 'true 或 false（留空默认 true）'
+  return '期望值（如 200 / 0 / true）'
+}
+
+function handleAssertionTypeChange(rule) {
+  if (rule.type === 'json_schema') {
+    rule.operator = 'schema'
+  } else if (rule.operator === 'schema' && rule.type !== 'jsonpath') {
+    rule.operator = 'eq'
+  }
+}
+
+function parseExpectedValue(text, operator, type) {
+  const raw = String(text ?? '').trim()
+  const isPlaceholder = raw.includes('{{') && raw.includes('}}')
+
+  if (type === 'json_schema' || operator === 'schema') {
+    if (isPlaceholder) return { ok: true, value: raw }
+    try {
+      const parsed = JSON.parse(raw)
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+        return { ok: false, error: 'JSON Schema 断言的期望值必须是 JSON 对象' }
+      }
+      return { ok: true, value: parsed }
+    } catch {
+      return { ok: false, error: 'JSON Schema 断言的期望值 JSON 格式不正确' }
+    }
+  }
+
+  if (operator === 'in') {
+    if (isPlaceholder) return { ok: true, value: raw }
+    try {
+      const parsed = JSON.parse(raw)
+      if (!Array.isArray(parsed) || parsed.length === 0) {
+        return { ok: false, error: 'in 操作符的期望值必须是非空 JSON 数组，如 [200, 201]' }
+      }
+      return { ok: true, value: parsed }
+    } catch {
+      return { ok: false, error: 'in 操作符的期望值必须是合法 JSON 数组，如 ["ADMIN","USER"]' }
+    }
+  }
+
+  if (operator === 'regex') {
+    if (!raw) return { ok: false, error: 'regex 操作符的期望值不能为空' }
+    return { ok: true, value: raw }
+  }
+
+  if (['length_eq', 'length_gt', 'length_lt'].includes(operator)) {
+    if (isPlaceholder) return { ok: true, value: raw }
+    if (!/^\d+$/.test(raw)) {
+      return { ok: false, error: `${operator} 操作符的期望值必须是非负整数` }
+    }
+    return { ok: true, value: Number(raw) }
+  }
+
+  if (raw === '') {
+    return { ok: true, value: operator === 'exists' ? true : '' }
+  }
+  if (raw === 'true') return { ok: true, value: true }
+  if (raw === 'false') return { ok: true, value: false }
+  if (raw === 'null') return { ok: true, value: null }
+  if (/^-?\d+(\.\d+)?$/.test(raw)) return { ok: true, value: Number(raw) }
+  return { ok: true, value: raw }
 }
 
 function openCaseDrawer(row = null) {
@@ -487,7 +574,12 @@ function openCaseDrawer(row = null) {
     type: a.type || 'status_code',
     expression: a.expression || '',
     operator: a.operator || 'eq',
-    expectedText: a.expected === undefined || a.expected === null ? '' : String(a.expected),
+    expectedText:
+      a.expected === undefined || a.expected === null
+        ? ''
+        : typeof a.expected === 'object'
+          ? JSON.stringify(a.expected)
+          : String(a.expected),
   }))
   if (!row && !caseForm.assertions.length) {
     caseForm.assertions.push({
@@ -545,12 +637,26 @@ async function saveCase() {
       expression: e.source === 'status_code' ? '' : (e.expression || '').trim(),
     }))
 
-  const assertions = caseForm.assertions.map((a) => ({
-    type: a.type,
-    operator: a.operator,
-    expression: a.type === 'jsonpath' ? (a.expression || '').trim() : null,
-    expected: parseExpectedValue(a.expectedText, a.operator),
-  }))
+  const assertions = []
+  for (let i = 0; i < caseForm.assertions.length; i += 1) {
+    const a = caseForm.assertions[i]
+    const expr = (a.expression || '').trim()
+    if (['jsonpath', 'header', 'cookie'].includes(a.type) && !expr) {
+      ElMessage.warning(`第 ${i + 1} 条断言（${a.type}）必须填写表达式`)
+      return
+    }
+    const parsedExpected = parseExpectedValue(a.expectedText, a.operator, a.type)
+    if (!parsedExpected.ok) {
+      ElMessage.warning(`第 ${i + 1} 条断言：${parsedExpected.error}`)
+      return
+    }
+    assertions.push({
+      type: a.type,
+      operator: a.operator,
+      expression: assertionNeedsExpression(a.type) ? expr || null : null,
+      expected: parsedExpected.value,
+    })
+  }
 
   saving.value = true
   try {
