@@ -94,11 +94,22 @@
               <span v-if="isPolling" class="polling-tip">自动刷新进度中...</span>
             </div>
 
-            <el-radio-group v-if="activeTask" v-model="logStatusFilter" size="small">
-              <el-radio-button value="all">全部 ({{ activeTask.logs?.length || 0 }})</el-radio-button>
-              <el-radio-button value="failed">失败 ({{ activeTask.failed_count }})</el-radio-button>
-              <el-radio-button value="passed">通过 ({{ activeTask.passed_count }})</el-radio-button>
-            </el-radio-group>
+            <div v-if="activeTask" class="detail-header-actions">
+              <el-radio-group v-model="logStatusFilter" size="small">
+                <el-radio-button value="all">全部 ({{ activeTask.logs?.length || 0 }})</el-radio-button>
+                <el-radio-button value="failed">失败 ({{ activeTask.failed_count }})</el-radio-button>
+                <el-radio-button value="passed">通过 ({{ activeTask.passed_count }})</el-radio-button>
+              </el-radio-group>
+              <el-button
+                size="small"
+                :icon="Download"
+                :loading="exportingJunit"
+                :disabled="activeTask.status === 'pending' || activeTask.status === 'running'"
+                @click="exportJunitXml"
+              >
+                导出 JUnit XML
+              </el-button>
+            </div>
           </div>
         </template>
 
@@ -145,8 +156,17 @@
                       </el-tag>
                       <span class="muted">{{ log.response_time_ms }} ms</span>
                     </div>
-                    <div v-if="log.status !== 'passed'" class="log-header-right">
+                    <div class="log-header-right">
                       <el-button
+                        size="small"
+                        plain
+                        :icon="CopyDocument"
+                        @click.stop="copyCurl(log)"
+                      >
+                        复制 cURL
+                      </el-button>
+                      <el-button
+                        v-if="log.status !== 'passed'"
                         type="danger"
                         size="small"
                         plain
@@ -214,7 +234,18 @@
 
                   <el-row :gutter="12">
                     <el-col :span="12">
-                      <div class="section-label">实际请求快照（变量已渲染）</div>
+                      <div class="section-label-row">
+                        <span class="section-label">实际请求快照（变量已渲染·已脱敏）</span>
+                        <el-button
+                          type="primary"
+                          link
+                          size="small"
+                          :icon="CopyDocument"
+                          @click="copyCurl(log)"
+                        >
+                          复制 cURL
+                        </el-button>
+                      </div>
                       <pre class="code-block">{{ JSON.stringify(log.request_snapshot, null, 2) }}</pre>
                     </el-col>
                     <el-col :span="12">
@@ -303,7 +334,8 @@
 <script setup>
 import { computed, onUnmounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
-import { MagicStick, Refresh } from '@element-plus/icons-vue'
+import { CopyDocument, Download, MagicStick, Refresh } from '@element-plus/icons-vue'
+import { ElMessage } from 'element-plus'
 import { marked } from 'marked'
 import { aiApi, tasksApi } from '../api'
 import { projectState } from '../stores/projectState'
@@ -317,6 +349,7 @@ const taskPageSize = ref(8)
 
 const activeTask = ref(null)
 const detailLoading = ref(false)
+const exportingJunit = ref(false)
 const expandedLogIds = ref([])
 const logStatusFilter = ref('all')
 const logPage = ref(1)
@@ -395,6 +428,109 @@ function formatResponseBody(body) {
     return JSON.stringify(JSON.parse(body), null, 2)
   } catch {
     return body
+  }
+}
+
+function shellSingleQuote(value) {
+  return `'${String(value).replace(/'/g, "'\\''")}'`
+}
+
+function buildCurlFromSnapshot(snapshot) {
+  if (!snapshot || !snapshot.url) return ''
+  const method = String(snapshot.method || 'GET').toUpperCase()
+  let fullUrl = String(snapshot.url)
+
+  const params = snapshot.params
+  if (params && typeof params === 'object' && Object.keys(params).length > 0) {
+    try {
+      const urlObj = new URL(fullUrl)
+      for (const [k, v] of Object.entries(params)) {
+        if (v === null || v === undefined) continue
+        if (Array.isArray(v)) {
+          v.forEach((item) => urlObj.searchParams.append(k, String(item)))
+        } else {
+          urlObj.searchParams.append(k, String(v))
+        }
+      }
+      fullUrl = urlObj.toString()
+    } catch {
+      const qs = new URLSearchParams()
+      for (const [k, v] of Object.entries(params)) {
+        if (v !== null && v !== undefined) qs.append(k, String(v))
+      }
+      const queryStr = qs.toString()
+      if (queryStr) fullUrl += (fullUrl.includes('?') ? '&' : '?') + queryStr
+    }
+  }
+
+  const lines = [`curl -X ${shellSingleQuote(method)} ${shellSingleQuote(fullUrl)}`]
+  const headers = snapshot.headers && typeof snapshot.headers === 'object' ? snapshot.headers : {}
+  let hasContentType = false
+  for (const [key, val] of Object.entries(headers)) {
+    if (val === null || val === undefined) continue
+    if (key.toLowerCase() === 'content-type') hasContentType = true
+    lines.push(`  -H ${shellSingleQuote(`${key}: ${val}`)}`)
+  }
+
+  if (snapshot.body !== null && snapshot.body !== undefined) {
+    const isJsonObj = typeof snapshot.body === 'object'
+    const bodyStr = isJsonObj ? JSON.stringify(snapshot.body) : String(snapshot.body)
+    if (isJsonObj && !hasContentType) {
+      lines.push("  -H 'Content-Type: application/json'")
+    }
+    lines.push(`  --data-raw ${shellSingleQuote(bodyStr)}`)
+  }
+
+  return lines.join(' \\\n')
+}
+
+async function copyTextToClipboard(text) {
+  if (window.isSecureContext && navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(text)
+    return
+  }
+  const textarea = document.createElement('textarea')
+  textarea.value = text
+  textarea.style.position = 'fixed'
+  textarea.style.opacity = '0'
+  document.body.appendChild(textarea)
+  textarea.select()
+  const ok = document.execCommand('copy')
+  document.body.removeChild(textarea)
+  if (!ok) throw new Error('Clipboard copy failed')
+}
+
+async function copyCurl(log) {
+  const cmd = buildCurlFromSnapshot(log?.request_snapshot)
+  if (!cmd) {
+    ElMessage.warning('该记录缺少有效请求快照，无法生成 cURL')
+    return
+  }
+  try {
+    await copyTextToClipboard(cmd)
+    ElMessage.success('已复制脱敏 cURL 命令到剪贴板')
+  } catch {
+    ElMessage.error('复制失败，请检查浏览器剪贴板权限')
+  }
+}
+
+async function exportJunitXml() {
+  if (!activeTask.value?.id) return
+  exportingJunit.value = true
+  try {
+    const xmlText = await tasksApi.exportJunitXml(activeTask.value.id)
+    const blob = new Blob([xmlText], { type: 'application/xml;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `task-${activeTask.value.id}-junit.xml`
+    document.body.appendChild(link)
+    link.click()
+    document.body.removeChild(link)
+    URL.revokeObjectURL(url)
+    ElMessage.success(`已导出 task-${activeTask.value.id}-junit.xml`)
+  } finally {
+    exportingJunit.value = false
   }
 }
 
@@ -687,11 +823,20 @@ onUnmounted(stopPolling)
   padding-right: 12px;
 }
 
-.log-header-left {
+.log-header-left,
+.log-header-right,
+.detail-header-actions {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+.log-header-left {
   min-width: 0;
+}
+
+.log-header-right {
+  flex-shrink: 0;
 }
 
 .log-case-name {
@@ -718,6 +863,17 @@ onUnmounted(stopPolling)
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+.section-label-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 4px;
+}
+
+.section-label-row .section-label {
+  margin-bottom: 0;
 }
 
 .section-label {

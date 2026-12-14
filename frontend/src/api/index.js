@@ -43,6 +43,7 @@ export const tasksApi = {
   listByProject: (projectId) => request.get(`/projects/${projectId}/tasks`),
   run: (data) => request.post('/tasks/run', data),
   detail: (taskId) => request.get(`/tasks/${taskId}`),
+  exportJunitXml: (taskId) => request.get(`/tasks/${taskId}/junit.xml`, { responseType: 'text' }),
   aiDiagnoseLog: (logId, data = { force_refresh: false }) =>
     request.post(`/logs/${logId}/ai-diagnose`, data),
 }

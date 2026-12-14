@@ -145,7 +145,7 @@
   - **目标文件**：`backend/app/engine/sanitizer.py`、`backend/app/engine/executor.py`、`backend/app/services/ai_service.py`、`backend/app/main.py`、`backend/tests/test_sanitizer.py`
   - **动手步骤**：对 `Authorization`/`Cookie`/`password`/`token` 等敏感字段在落库快照和外发大模型前自动脱敏；在 `lifespan` 启动时自动修复容器重启遗留的 `pending`/`running` 僵尸任务。
 
-- [ ] **6.4 报告研发协同升级（失败请求一键复制 `cURL` + JUnit XML 导出接口）**
+- [x] **6.4 报告研发协同升级（失败请求一键复制 `cURL` + JUnit XML 导出接口）**
   - **目标文件**：`backend/app/api/tasks.py`、`frontend/src/views/ReportView.vue`、`backend/tests/test_report_export.py`
   - **动手步骤**：提供 JUnit XML 导出供 CI/CD 原生展示；报告页支持单条请求快照一键复制为可执行 `curl` 命令。
 

@@ -1,4 +1,4 @@
-from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException, Response, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -16,6 +16,7 @@ from app.schemas.task import (
     TaskTriggerResponse,
 )
 from app.services.ai_service import AIConfigError, AIServiceError, diagnose_failed_log
+from app.services.report_export import build_junit_xml
 from app.services.runner_service import create_execution_task, run_execution_task
 
 router = APIRouter(tags=["Execution Tasks"])
@@ -105,6 +106,63 @@ def get_task_detail(
     return ExecutionTaskDetail(
         **summary.model_dump(),
         logs=[ExecutionLogRead.model_validate(log) for log in logs],
+    )
+
+
+@router.get(
+    "/api/tasks/{task_id}/junit.xml",
+    summary="导出标准 JUnit XML 测试报告（供 GitHub Actions / GitLab CI / Jenkins 解析）",
+    responses={
+        200: {
+            "content": {"application/xml": {}},
+            "description": "标准 JUnit XML 报告文件",
+        }
+    },
+)
+def export_task_junit_xml(
+    task_id: int,
+    db: Session = Depends(get_db),
+) -> Response:
+    task = db.get(ExecutionTask, task_id)
+    if not task:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Execution task {task_id} not found",
+        )
+
+    project = db.get(Project, task.project_id)
+    logs = list(
+        db.execute(
+            select(ExecutionLog)
+            .where(ExecutionLog.task_id == task_id)
+            .order_by(ExecutionLog.id.asc())
+        )
+        .scalars()
+        .all()
+    )
+
+    task_dict = {
+        "id": task.id,
+        "project_id": task.project_id,
+        "env_id": task.env_id,
+        "status": task.status,
+        "trigger_source": task.trigger_source,
+        "duration_ms": task.duration_ms,
+        "created_at": task.created_at,
+    }
+    log_dicts = [ExecutionLogRead.model_validate(log).model_dump() for log in logs]
+
+    xml_content = build_junit_xml(
+        task=task_dict,
+        logs=log_dicts,
+        project_name=project.name if project else None,
+    )
+    return Response(
+        content=xml_content,
+        media_type="application/xml; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="task-{task_id}-junit.xml"'
+        },
     )
 
 
