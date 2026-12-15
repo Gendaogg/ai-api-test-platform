@@ -74,6 +74,19 @@ app = FastAPI(
 )
 
 
+def _extract_client_ip(request: Request) -> str:
+    """优先从反向代理透传头提取真实客户端 IP（供 AI 滑动窗口限流使用）。"""
+    xff = request.headers.get("X-Forwarded-For", "").strip()
+    if xff:
+        first_ip = xff.split(",", 1)[0].strip()
+        if first_ip:
+            return first_ip
+    x_real_ip = request.headers.get("X-Real-IP", "").strip()
+    if x_real_ip:
+        return x_real_ip
+    return request.client.host if request.client else "unknown"
+
+
 @app.middleware("http")
 async def auth_and_rate_limit_middleware(request: Request, call_next):
     """全局 JWT 登录鉴权、RBAC 角色控制与 AI 接口滑动窗口限流中间件。"""
@@ -124,7 +137,7 @@ async def auth_and_rate_limit_middleware(request: Request, call_next):
             if role == "viewer"
             else settings.ai_rate_limit_per_minute
         )
-        client_host = request.client.host if request.client else "unknown"
+        client_host = _extract_client_ip(request)
         subject = (
             f"user:{user_claims.get('sub')}:{role}"
             if user_claims
@@ -147,12 +160,19 @@ async def auth_and_rate_limit_middleware(request: Request, call_next):
     return await call_next(request)
 
 
+_default_cors_origins = [
+    "http://127.0.0.1:5173",
+    "http://localhost:5173",
+]
+_extra_cors_origins = [
+    origin.strip()
+    for origin in (settings.cors_origins or "").split(",")
+    if origin.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://127.0.0.1:5173",
-        "http://localhost:5173",
-    ],
+    allow_origins=list(dict.fromkeys(_default_cors_origins + _extra_cors_origins)),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

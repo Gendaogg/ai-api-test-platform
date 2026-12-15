@@ -34,6 +34,9 @@ class Settings(BaseSettings):
     # 8.1 轻量定时巡检开关
     scheduler_enabled: bool = True
 
+    # 可选额外允许的 CORS 来源（逗号分隔，例如 https://apitest.gendaogg.xyz）
+    cors_origins: str = ""
+
     model_config = SettingsConfigDict(
         env_file=PROJECT_ROOT / ".env",
         env_file_encoding="utf-8",

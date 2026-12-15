@@ -131,6 +131,7 @@ npm run dev
 
 ## 项目文档导航
 
-- [SPEC.md](./SPEC.md)：完整核心技术方案（目录规范、6 张表结构、引擎与 AI 设计、API 契约）
+- [SPEC.md](./SPEC.md)：完整核心技术方案（目录规范、表结构、引擎与 AI 设计、API 契约）
 - [ROADMAP.md](./ROADMAP.md)：分步开发路线图与验收/面试复盘清单（V1.0 阶段 0~5 与 V2.0 阶段 6~8 已全部完成）
+- [deploy/DEPLOY_SSL.md](./deploy/DEPLOY_SSL.md)：云服务器 2核2G 生产部署、宿主机 Nginx 反代与 Let's Encrypt 免费 HTTPS/SSL 自动续期指南
 - [AGENTS.md](./AGENTS.md)：AI 导师带教协作规则与技术红线
