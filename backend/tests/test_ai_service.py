@@ -286,3 +286,117 @@ def test_probe_endpoint_sample_network_error_degrades_gracefully() -> None:
 
     assert sample["ok"] is False
     assert "ConnectTimeout" in sample["error"]
+
+
+def test_get_safe_ai_config_fetches_remote_models_filters_non_chat_and_caches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证从 LLM_BASE_URL/models 自动拉取对话模型、过滤非对话模型、默认模型置顶及 TTL 缓存与强制刷新。"""
+    ai_service.clear_remote_models_cache()
+    monkeypatch.setattr(ai_service.settings, "llm_api_key", "sk-live-1234567890abcdef")
+    monkeypatch.setattr(ai_service.settings, "llm_base_url", "https://api.example-llm.com/v1/")
+    monkeypatch.setattr(ai_service.settings, "llm_model", "deepseek-chat")
+    monkeypatch.setattr(ai_service.settings, "llm_available_models", "stale-env-model")
+
+    call_count = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        call_count += 1
+        assert str(request.url) == "https://api.example-llm.com/v1/models"
+        assert request.headers.get("Authorization") == "Bearer sk-live-1234567890abcdef"
+        return httpx.Response(
+            status_code=200,
+            json={
+                "object": "list",
+                "data": [
+                    {"id": "deepseek-reasoner"},
+                    {"id": "deepseek-chat"},
+                    {"id": "text-embedding-3-small"},
+                    {"id": "whisper-1"},
+                    {"id": "dall-e-3"},
+                    {"id": "bge-reranker-v2"},
+                    {"id": "gpt-4o-mini"},
+                ],
+            },
+        )
+
+    try:
+        with httpx.Client(transport=httpx.MockTransport(handler)) as mock_http:
+            # 首次拉取：命中远程，过滤非 Chat 模型，默认模型 deepseek-chat 置顶
+            cfg1 = ai_service.get_safe_ai_config(refresh=False, http_client=mock_http)
+            assert cfg1["models_source"] == "remote"
+            assert cfg1["models_fetch_error"] is None
+            assert cfg1["available_models"] == [
+                "deepseek-chat",
+                "deepseek-reasoner",
+                "gpt-4o-mini",
+            ]
+            assert call_count == 1
+
+            # 第二次不传 refresh：命中 5 分钟缓存，不再发网络请求
+            cfg2 = ai_service.get_safe_ai_config(refresh=False, http_client=mock_http)
+            assert cfg2["models_source"] == "cache"
+            assert cfg2["available_models"] == cfg1["available_models"]
+            assert call_count == 1
+
+            # 显式 refresh=True：穿透缓存重新请求远程接口
+            cfg3 = ai_service.get_safe_ai_config(refresh=True, http_client=mock_http)
+            assert cfg3["models_source"] == "remote"
+            assert call_count == 2
+    finally:
+        ai_service.clear_remote_models_cache()
+
+
+def test_get_safe_ai_config_degrades_gracefully_on_http_error_or_ssrf(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """上游不支持 /models（404）或 base_url 触发 SSRF 时优雅降级为 .env 兜底列表且不报错。"""
+    ai_service.clear_remote_models_cache()
+    monkeypatch.setattr(ai_service.settings, "llm_api_key", "sk-live-1234567890abcdef")
+    monkeypatch.setattr(ai_service.settings, "llm_base_url", "https://api.no-models.test/v1")
+    monkeypatch.setattr(ai_service.settings, "llm_model", "custom-chat")
+    monkeypatch.setattr(ai_service.settings, "llm_available_models", "custom-chat,custom-pro")
+
+    def handler_404(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status_code=404, json={"error": "not found"})
+
+    try:
+        with httpx.Client(transport=httpx.MockTransport(handler_404)) as mock_http:
+            cfg = ai_service.get_safe_ai_config(refresh=True, http_client=mock_http)
+        assert cfg["models_source"] == "env_fallback"
+        assert cfg["available_models"] == ["custom-chat", "custom-pro"]
+        assert cfg["models_fetch_error"] is not None and "404" in cfg["models_fetch_error"]
+
+        # SSRF 云元数据地址直接被安全拦截并降级
+        monkeypatch.setattr(ai_service.settings, "llm_base_url", "http://169.254.169.254/v1")
+        cfg_ssrf = ai_service.get_safe_ai_config(refresh=True)
+        assert cfg_ssrf["models_source"] == "env_fallback"
+        assert cfg_ssrf["models_fetch_error"] is not None and "SSRF" in cfg_ssrf["models_fetch_error"]
+    finally:
+        ai_service.clear_remote_models_cache()
+
+
+def test_get_safe_ai_config_unconfigured_key_skips_remote_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """未配置有效 LLM_API_KEY 时直接走本地 .env 列表，不发起任何外网请求。"""
+    ai_service.clear_remote_models_cache()
+    monkeypatch.setattr(ai_service.settings, "llm_api_key", "your_api_key_here")
+    monkeypatch.setattr(ai_service.settings, "llm_model", "deepseek-chat")
+    monkeypatch.setattr(ai_service.settings, "llm_available_models", "deepseek-chat,qwen-plus")
+
+    called = False
+
+    def fail_if_called(_request: httpx.Request) -> httpx.Response:
+        nonlocal called
+        called = True
+        return httpx.Response(status_code=200, json={"data": []})
+
+    with httpx.Client(transport=httpx.MockTransport(fail_if_called)) as mock_http:
+        cfg = ai_service.get_safe_ai_config(refresh=True, http_client=mock_http)
+
+    assert called is False
+    assert cfg["api_key_configured"] is False
+    assert cfg["models_source"] == "env_fallback"
+    assert cfg["available_models"] == ["deepseek-chat", "qwen-plus"]
