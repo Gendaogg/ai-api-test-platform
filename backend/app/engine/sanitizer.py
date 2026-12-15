@@ -251,13 +251,30 @@ def sanitize_request_snapshot(snapshot: dict[str, Any] | None) -> dict[str, Any]
     """对执行器生成的 request_snapshot 进行全字段脱敏。"""
     if not isinstance(snapshot, dict):
         return {}
-    return {
+    result: dict[str, Any] = {
         "method": snapshot.get("method"),
         "url": sanitize_url(snapshot.get("url")),
         "headers": sanitize_headers(snapshot.get("headers")),
         "params": sanitize_data(snapshot.get("params") or {}),
         "body": sanitize_data(snapshot.get("body")),
     }
+    if "body_type" in snapshot:
+        result["body_type"] = snapshot.get("body_type")
+    return result
+
+
+def find_sensitive_keys(variables: dict[str, Any] | None) -> list[str]:
+    """识别环境变量字典中属于敏感凭据的键名（按原序去重返回）。"""
+    if not isinstance(variables, dict):
+        return []
+    return [str(k) for k in variables.keys() if classify_sensitive_key(str(k))]
+
+
+def sanitize_env_variables(variables: dict[str, Any] | None) -> dict[str, Any]:
+    """对环境变量字典中的敏感键值脱敏（供 viewer 角色服务端返回时强制打码）。"""
+    if not isinstance(variables, dict):
+        return {}
+    return sanitize_data(variables)
 
 
 def sanitize_text_secrets(text: str | None) -> str | None:

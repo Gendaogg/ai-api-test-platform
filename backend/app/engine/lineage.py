@@ -290,3 +290,66 @@ def analyze_case_lineage(
         "issues": issues,
         "suggested_order": suggested_order,
     }
+
+
+def resolve_upstream_dependency_chain(
+    target_case: CaseLineageInput,
+    candidate_cases: list[CaseLineageInput],
+    env_var_names: set[str] | list[str] | None = None,
+) -> list[int]:
+    """基于变量血缘递归解析某条目标用例所需的前置依赖用例 ID 列表（按执行拓扑序返回）。
+
+    - 环境变量已提供的变量不会拉取额外前置用例；
+    - 遇到多个生产者时，按 (order_index, case_id) 优先选取排在最前的生产者；
+    - 遇到循环依赖时自动防环剪枝，保证稳定终止。
+    """
+    env_vars = {str(v).strip() for v in (env_var_names or []) if str(v).strip()}
+    ordered = sorted(candidate_cases, key=lambda c: (c.order_index, c.case_id))
+
+    producers_by_var: dict[str, list[CaseLineageInput]] = {}
+    case_by_id: dict[int, CaseLineageInput] = {}
+    for c in ordered:
+        case_by_id[c.case_id] = c
+        for v in extract_case_produced_vars(c.extractors):
+            producers_by_var.setdefault(v, []).append(c)
+
+    known_var_pool = env_vars | set(producers_by_var.keys())
+
+    def _consumed_of(case_item: CaseLineageInput) -> list[str]:
+        consumed: list[str] = []
+        _collect_consumed_vars(case_item.path, known_var_pool, consumed)
+        _collect_consumed_vars(case_item.headers, known_var_pool, consumed)
+        _collect_consumed_vars(case_item.params, known_var_pool, consumed)
+        _collect_consumed_vars(case_item.body, known_var_pool, consumed)
+        for rule in case_item.assertions or []:
+            if isinstance(rule, dict):
+                _collect_consumed_vars(rule.get("expected"), known_var_pool, consumed)
+        return consumed
+
+    visited: set[int] = {target_case.case_id}
+    in_stack: set[int] = {target_case.case_id}
+    dep_order: list[int] = []
+
+    def _dfs(current: CaseLineageInput) -> None:
+        for var in _consumed_of(current):
+            if var in env_vars:
+                continue
+            candidates = [
+                prod
+                for prod in producers_by_var.get(var, [])
+                if prod.case_id != current.case_id and prod.case_id != target_case.case_id
+            ]
+            if not candidates:
+                continue
+            producer = candidates[0]
+            if producer.case_id in in_stack:
+                continue
+            if producer.case_id not in visited:
+                visited.add(producer.case_id)
+                in_stack.add(producer.case_id)
+                _dfs(producer)
+                in_stack.remove(producer.case_id)
+                dep_order.append(producer.case_id)
+
+    _dfs(target_case)
+    return dep_order

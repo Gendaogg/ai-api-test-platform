@@ -1,6 +1,7 @@
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+import json
 import time
 from typing import Any
 
@@ -20,6 +21,7 @@ from app.engine.sanitizer import (
 MAX_RESPONSE_BODY_BYTES = 10 * 1024  # 响应体快照最大保留 10KB
 TRUNCATED_SUFFIX = "\n... [truncated]"
 METHODS_WITHOUT_EMPTY_BODY = {"GET", "HEAD", "DELETE"}
+SUPPORTED_BODY_TYPES = {"json", "form", "multipart", "raw"}
 
 
 @dataclass
@@ -33,6 +35,7 @@ class CaseSpec:
     headers: dict[str, Any] = field(default_factory=dict)
     params: dict[str, Any] = field(default_factory=dict)
     body: Any = field(default_factory=dict)
+    body_type: str = "json"
     extractors: list[dict[str, Any]] = field(default_factory=list)
     assertions: list[dict[str, Any]] = field(default_factory=list)
 
@@ -69,6 +72,107 @@ def _truncate_text(text: str, max_bytes: int = MAX_RESPONSE_BODY_BYTES) -> str:
     return truncated + TRUNCATED_SUFFIX
 
 
+def _merge_headers(
+    default_headers: dict[str, Any] | None,
+    case_headers: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """合并环境默认请求头与单条用例请求头（用例头按大小写不敏感优先覆盖）。"""
+    merged: dict[str, Any] = {}
+    key_index: dict[str, str] = {}
+
+    for source in (default_headers or {}, case_headers or {}):
+        if not isinstance(source, dict):
+            continue
+        for k, v in source.items():
+            key_str = str(k)
+            lower_key = key_str.lower()
+            if lower_key in key_index and key_index[lower_key] != key_str:
+                merged.pop(key_index[lower_key], None)
+            merged[key_str] = v
+            key_index[lower_key] = key_str
+    return merged
+
+
+def _prepare_request_body(
+    method: str,
+    body_type: str,
+    rendered_body: Any,
+    rendered_headers: dict[str, Any],
+) -> tuple[dict[str, Any], Any, dict[str, Any]]:
+    """根据 body_type 组装 httpx 请求参数，返回 (request_kwargs, snapshot_body, effective_headers)。"""
+    btype = (body_type or "json").strip().lower()
+    if btype not in SUPPORTED_BODY_TYPES:
+        btype = "json"
+
+    headers_copy = dict(rendered_headers)
+
+    if btype == "json":
+        send_json: Any = rendered_body
+        if rendered_body is None or (
+            method in METHODS_WITHOUT_EMPTY_BODY and rendered_body == {}
+        ):
+            send_json = None
+        kwargs = {"json": send_json} if send_json is not None else {}
+        return kwargs, send_json, headers_copy
+
+    if btype == "form":
+        if rendered_body is None or (
+            method in METHODS_WITHOUT_EMPTY_BODY and rendered_body in ({}, "", [])
+        ):
+            return {}, None, headers_copy
+        if isinstance(rendered_body, dict):
+            form_data = {
+                str(k): "" if v is None else str(v)
+                for k, v in rendered_body.items()
+            }
+            return {"data": form_data}, form_data, headers_copy
+        raw_str = str(rendered_body)
+        return {"content": raw_str.encode("utf-8")}, raw_str, headers_copy
+
+    if btype == "multipart":
+        if rendered_body is None or (
+            method in METHODS_WITHOUT_EMPTY_BODY and rendered_body in ({}, "", [])
+        ):
+            return {}, None, headers_copy
+        # 移除手写 multipart Content-Type，交由 httpx 自动附带正确 boundary
+        for hk in list(headers_copy.keys()):
+            if hk.lower() == "content-type" and "multipart/form-data" in str(headers_copy[hk]).lower():
+                headers_copy.pop(hk, None)
+
+        files_payload: list[tuple[str, Any]] = []
+        if isinstance(rendered_body, dict):
+            for k, v in rendered_body.items():
+                field_name = str(k)
+                if isinstance(v, dict) and ("filename" in v or "content" in v):
+                    filename = str(v.get("filename") or f"{field_name}.txt")
+                    raw_content = v.get("content", "")
+                    content_bytes = (
+                        raw_content
+                        if isinstance(raw_content, bytes)
+                        else str(raw_content).encode("utf-8")
+                    )
+                    content_type = str(v.get("content_type") or "application/octet-stream")
+                    files_payload.append((field_name, (filename, content_bytes, content_type)))
+                else:
+                    files_payload.append((field_name, (None, "" if v is None else str(v))))
+            return ({"files": files_payload} if files_payload else {}), rendered_body, headers_copy
+        raw_str = str(rendered_body)
+        return {"content": raw_str.encode("utf-8")}, raw_str, headers_copy
+
+    # raw 模式：按原始字符串或序列化后的文本发送
+    if rendered_body is None or (
+        method in METHODS_WITHOUT_EMPTY_BODY and rendered_body in ({}, "", [])
+    ):
+        return {}, None, headers_copy
+    if isinstance(rendered_body, str):
+        raw_text = rendered_body
+    elif isinstance(rendered_body, (dict, list)):
+        raw_text = json.dumps(rendered_body, ensure_ascii=False)
+    else:
+        raw_text = str(rendered_body)
+    return {"content": raw_text.encode("utf-8")}, raw_text, headers_copy
+
+
 class CaseExecutor:
     """串联变量渲染 -> HTTP 请求 -> 变量提取 -> 断言校验的单用例/链式执行器。"""
 
@@ -79,6 +183,8 @@ class CaseExecutor:
         timeout: float = 10.0,
         client: httpx.Client | None = None,
         mask_secrets: bool = True,
+        verify_ssl: bool = True,
+        default_headers: dict[str, Any] | None = None,
     ) -> None:
         self.base_url = base_url
         self.context = context if context is not None else RuntimeContext()
@@ -87,6 +193,8 @@ class CaseExecutor:
         self._external_client = client
         # 默认开启快照脱敏（Secure by Default）：真实请求仍发明文，但返回/落库快照自动打码
         self.mask_secrets = mask_secrets
+        self.verify_ssl = verify_ssl
+        self.default_headers = dict(default_headers) if default_headers else {}
 
     def run_case(
         self,
@@ -98,7 +206,7 @@ class CaseExecutor:
         if active_client is not None:
             return self._execute_with_client(case, active_client)
 
-        with httpx.Client(timeout=self.timeout) as own_client:
+        with httpx.Client(timeout=self.timeout, verify=self.verify_ssl) as own_client:
             return self._execute_with_client(case, own_client)
 
     def run_suite(self, cases: list[CaseSpec]) -> list[CaseExecutionResult]:
@@ -112,7 +220,7 @@ class CaseExecutor:
                 results.append(self._execute_with_client(case, self._external_client))
             return results
 
-        with httpx.Client(timeout=self.timeout) as own_client:
+        with httpx.Client(timeout=self.timeout, verify=self.verify_ssl) as own_client:
             for case in cases:
                 results.append(self._execute_with_client(case, own_client))
         return results
@@ -123,28 +231,34 @@ class CaseExecutor:
         client: httpx.Client,
     ) -> CaseExecutionResult:
         method = case.method.upper()
+        body_type = (case.body_type or "json").strip().lower()
+        if body_type not in SUPPORTED_BODY_TYPES:
+            body_type = "json"
 
-        # 1. 使用当前上下文渲染路径、请求头、Query 参数与请求体
+        # 1. 使用当前上下文渲染路径、环境默认头+用例头、Query 参数与请求体
         rendered_path = str(self.context.render(case.path))
         url = _build_url(self.base_url, rendered_path)
-        rendered_headers = self.context.render(case.headers or {})
+        merged_headers = _merge_headers(
+            self.context.render(self.default_headers) if self.default_headers else {},
+            self.context.render(case.headers or {}),
+        )
         rendered_params = self.context.render(case.params or {})
         rendered_body = self.context.render(case.body)
 
-        # GET/HEAD/DELETE 且 body 为默认空字典 {} 时，不强行发 JSON Body；
-        # POST/PUT/PATCH 保留 {} 以支持“必填字段缺失”等边界测试。
-        send_json: Any = rendered_body
-        if rendered_body is None or (
-            method in METHODS_WITHOUT_EMPTY_BODY and rendered_body == {}
-        ):
-            send_json = None
+        body_kwargs, snapshot_body, effective_headers = _prepare_request_body(
+            method=method,
+            body_type=body_type,
+            rendered_body=rendered_body,
+            rendered_headers=merged_headers,
+        )
 
         request_snapshot = {
             "method": method,
             "url": url,
-            "headers": rendered_headers,
+            "headers": effective_headers,
             "params": rendered_params,
-            "body": send_json,
+            "body_type": body_type,
+            "body": snapshot_body,
         }
 
         # 2. 发送 HTTP 请求并精确计时
@@ -153,9 +267,9 @@ class CaseExecutor:
             response = client.request(
                 method=method,
                 url=url,
-                headers=rendered_headers or None,
+                headers=effective_headers or None,
                 params=rendered_params or None,
-                json=send_json,
+                **body_kwargs,
             )
         except httpx.HTTPError as exc:
             elapsed_ms = int((time.perf_counter() - start) * 1000)
@@ -259,6 +373,8 @@ def run_suites_concurrently(
     timeout: float = 10.0,
     max_concurrency: int = 3,
     mask_secrets: bool = True,
+    verify_ssl: bool = True,
+    default_headers: dict[str, Any] | None = None,
     client_factory: Callable[[], httpx.Client] | None = None,
 ) -> list[SuiteExecutionResult]:
     """受控并发执行多个测试套件：每个套件拥有独立 RuntimeContext 与独立 httpx.Client。
@@ -285,6 +401,8 @@ def run_suites_concurrently(
                     timeout=timeout,
                     client=client,
                     mask_secrets=mask_secrets,
+                    verify_ssl=verify_ssl,
+                    default_headers=default_headers,
                 )
                 case_results = executor.run_suite(suite.cases)
         else:
@@ -293,6 +411,8 @@ def run_suites_concurrently(
                 context=ctx,
                 timeout=timeout,
                 mask_secrets=mask_secrets,
+                verify_ssl=verify_ssl,
+                default_headers=default_headers,
             )
             case_results = executor.run_suite(suite.cases)
 

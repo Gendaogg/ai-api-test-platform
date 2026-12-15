@@ -22,7 +22,8 @@ class ParsedEndpoint:
     path: str
     headers_schema: dict[str, Any] = field(default_factory=dict)
     params_schema: dict[str, Any] = field(default_factory=dict)
-    body_schema: dict[str, Any] = field(default_factory=dict)
+    body_schema: Any = field(default_factory=dict)
+    tags: list[str] = field(default_factory=list)
     description: str | None = None
 
 
@@ -626,6 +627,7 @@ def parse_openapi_spec(
                     headers_schema=headers_schema,
                     params_schema=params_schema,
                     body_schema=body_schema,
+                    tags=tags,
                     description=rich_description,
                 )
             )
@@ -739,6 +741,7 @@ def parse_postman_collection(
                     headers_schema=headers_schema,
                     params_schema=params_schema,
                     body_schema=body_schema,
+                    tags=[folder_prefix] if folder_prefix else [],
                     description=str(desc) if desc is not None else None,
                 )
             )
