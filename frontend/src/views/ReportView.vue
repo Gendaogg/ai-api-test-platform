@@ -52,7 +52,10 @@
                   effect="plain"
                   size="small"
                 >
-                  {{ item.trigger_source }}
+                  {{ triggerSourceLabel(item.trigger_source) }}
+                </el-tag>
+                <el-tag v-if="item.env_name" type="info" effect="plain" size="small">
+                  {{ item.env_name }}
                 </el-tag>
               </div>
               <span class="task-duration">{{ item.duration_ms }} ms</span>
@@ -101,6 +104,9 @@
               <el-tag v-if="activeTask" :type="taskStatusTag(activeTask.status)" size="small">
                 {{ activeTask.status }}
               </el-tag>
+              <el-tag v-if="activeTask?.env_name" type="info" effect="plain" size="small">
+                环境：{{ activeTask.env_name }}
+              </el-tag>
               <span v-if="isPolling" class="polling-tip">自动刷新进度中...</span>
             </div>
 
@@ -110,6 +116,28 @@
                 <el-radio-button value="failed">失败 ({{ activeTask.failed_count }})</el-radio-button>
                 <el-radio-button value="passed">通过 ({{ activeTask.passed_count }})</el-radio-button>
               </el-radio-group>
+              <el-button
+                v-if="activeTask.failed_count > 0"
+                type="primary"
+                plain
+                size="small"
+                :icon="VideoPlay"
+                :loading="rerunning"
+                :disabled="activeTask.status === 'pending' || activeTask.status === 'running' || isReadOnlyViewer"
+                @click="rerunActiveTask(true)"
+              >
+                仅重跑失败
+              </el-button>
+              <el-button
+                size="small"
+                plain
+                :icon="Refresh"
+                :loading="rerunning"
+                :disabled="activeTask.status === 'pending' || activeTask.status === 'running' || isReadOnlyViewer"
+                @click="rerunActiveTask(false)"
+              >
+                重跑全部
+              </el-button>
               <el-button
                 v-if="activeTask.failed_count > 0"
                 type="warning"
@@ -130,6 +158,22 @@
               >
                 导出 JUnit XML
               </el-button>
+              <el-popconfirm
+                title="确认删除该历史测试报告及其明细？"
+                @confirm="deleteActiveTask"
+              >
+                <template #reference>
+                  <el-button
+                    type="danger"
+                    plain
+                    size="small"
+                    :icon="Delete"
+                    :disabled="activeTask.status === 'running' || isReadOnlyViewer"
+                  >
+                    删除
+                  </el-button>
+                </template>
+              </el-popconfirm>
             </div>
           </div>
         </template>
@@ -181,6 +225,14 @@
                       <el-button
                         size="small"
                         plain
+                        :icon="Edit"
+                        @click.stop="jumpEditCase(log)"
+                      >
+                        编辑用例
+                      </el-button>
+                      <el-button
+                        size="small"
+                        plain
                         :icon="CopyDocument"
                         @click.stop="copyCurl(log)"
                       >
@@ -192,6 +244,7 @@
                         size="small"
                         plain
                         :icon="Tools"
+                        :disabled="isReadOnlyViewer"
                         @click.stop="openHealDrawer(log)"
                       >
                         AI 自愈
@@ -343,6 +396,14 @@
           </el-select>
           <el-button
             size="small"
+            plain
+            :icon="Refresh"
+            :loading="refreshingModels"
+            title="从当前 LLM_BASE_URL 重新拉取可用模型列表"
+            @click="refreshAiModels"
+          />
+          <el-button
+            size="small"
             :icon="Refresh"
             :loading="diagLoading"
             @click="openDiagnosisDrawer(diagTargetLog, true)"
@@ -399,6 +460,14 @@
               :value="m"
             />
           </el-select>
+          <el-button
+            size="small"
+            plain
+            :icon="Refresh"
+            :loading="refreshingModels"
+            title="从当前 LLM_BASE_URL 重新拉取可用模型列表"
+            @click="refreshAiModels"
+          />
           <el-button
             size="small"
             :icon="Refresh"
@@ -476,11 +545,22 @@
         <el-button @click="healDrawerVisible = false">关闭</el-button>
         <el-button
           v-if="healResult?.patch?.can_auto_heal"
+          plain
           type="primary"
           :loading="applyingHeal"
-          @click="applyHealPatch"
+          :disabled="isReadOnlyViewer"
+          @click="applyHealPatch(false)"
         >
-          确认应用补丁到用例
+          仅应用补丁
+        </el-button>
+        <el-button
+          v-if="healResult?.patch?.can_auto_heal"
+          type="primary"
+          :loading="applyingHeal"
+          :disabled="isReadOnlyViewer"
+          @click="applyHealPatch(true)"
+        >
+          应用并重跑失败用例
         </el-button>
       </div>
     </template>
@@ -592,14 +672,24 @@
 
 <script setup>
 import { computed, onUnmounted, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
-import { CopyDocument, Download, MagicStick, Refresh, Tools } from '@element-plus/icons-vue'
+import { useRoute, useRouter } from 'vue-router'
+import {
+  CopyDocument,
+  Delete,
+  Download,
+  Edit,
+  MagicStick,
+  Refresh,
+  Tools,
+  VideoPlay,
+} from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import { marked } from 'marked'
 import { aiApi, tasksApi } from '../api'
-import { projectState } from '../stores/projectState'
+import { isReadOnlyViewer, projectState } from '../stores/projectState'
 
 const route = useRoute()
+const router = useRouter()
 
 const tasks = ref([])
 const listLoading = ref(false)
@@ -608,6 +698,7 @@ const taskPageSize = ref(8)
 
 const activeTask = ref(null)
 const detailLoading = ref(false)
+const rerunning = ref(false)
 const exportingJunit = ref(false)
 const expandedLogIds = ref([])
 const logStatusFilter = ref('all')
@@ -622,6 +713,7 @@ const diagTargetLog = ref(null)
 const diagLoading = ref(false)
 const diagResult = ref(null)
 const aiConfig = ref(null)
+const refreshingModels = ref(false)
 const selectedDiagModel = ref('')
 
 // 7.4 任务级聚类总结与自愈补丁状态
@@ -675,6 +767,17 @@ function formatDate(isoStr) {
 function taskStatusTag(status) {
   const map = { pending: 'info', running: 'warning', completed: 'success', failed: 'danger' }
   return map[status] || 'info'
+}
+
+function triggerSourceLabel(source) {
+  const map = {
+    manual: '手动执行',
+    webhook: 'Webhook',
+    suite: '套件并发',
+    schedule: '定时巡检',
+    rerun: '报告重跑',
+  }
+  return map[source] || source
 }
 
 function logStatusTag(status) {
@@ -750,12 +853,30 @@ function buildCurlFromSnapshot(snapshot) {
   }
 
   if (snapshot.body !== null && snapshot.body !== undefined) {
-    const isJsonObj = typeof snapshot.body === 'object'
-    const bodyStr = isJsonObj ? JSON.stringify(snapshot.body) : String(snapshot.body)
-    if (isJsonObj && !hasContentType) {
-      lines.push("  -H 'Content-Type: application/json'")
+    const btype = String(snapshot.body_type || 'json').toLowerCase()
+    if (btype === 'form' && typeof snapshot.body === 'object' && !Array.isArray(snapshot.body)) {
+      if (!hasContentType) {
+        lines.push("  -H 'Content-Type: application/x-www-form-urlencoded'")
+      }
+      for (const [fk, fv] of Object.entries(snapshot.body)) {
+        lines.push(`  --data-urlencode ${shellSingleQuote(`${fk}=${fv ?? ''}`)}`)
+      }
+    } else if (btype === 'multipart' && typeof snapshot.body === 'object' && !Array.isArray(snapshot.body)) {
+      for (const [fk, fv] of Object.entries(snapshot.body)) {
+        if (fv && typeof fv === 'object' && fv.filename) {
+          lines.push(`  -F ${shellSingleQuote(`${fk}=@${fv.filename}`)}`)
+        } else {
+          lines.push(`  -F ${shellSingleQuote(`${fk}=${fv ?? ''}`)}`)
+        }
+      }
+    } else {
+      const isJsonObj = typeof snapshot.body === 'object'
+      const bodyStr = isJsonObj ? JSON.stringify(snapshot.body) : String(snapshot.body)
+      if (isJsonObj && !hasContentType && btype === 'json') {
+        lines.push("  -H 'Content-Type: application/json'")
+      }
+      lines.push(`  --data-raw ${shellSingleQuote(bodyStr)}`)
     }
-    lines.push(`  --data-raw ${shellSingleQuote(bodyStr)}`)
   }
 
   return lines.join(' \\\n')
@@ -980,6 +1101,26 @@ async function ensureAiConfigLoaded() {
   }
 }
 
+async function refreshAiModels() {
+  refreshingModels.value = true
+  try {
+    const cfg = await aiApi.getConfig(true)
+    aiConfig.value = cfg
+    if (!selectedDiagModel.value) {
+      selectedDiagModel.value = cfg.default_model
+    }
+    if (cfg.models_source === 'remote') {
+      ElMessage.success(`已拉取 ${cfg.available_models.length} 个可用模型`)
+    } else if (cfg.models_fetch_error) {
+      ElMessage.warning(cfg.models_fetch_error)
+    } else {
+      ElMessage.info('未配置有效 API Key，已使用本地模型列表')
+    }
+  } finally {
+    refreshingModels.value = false
+  }
+}
+
 async function openTaskSummaryDrawer(forceRefresh = false) {
   if (!activeTask.value?.id) return
   summaryDrawerVisible.value = true
@@ -1015,18 +1156,47 @@ async function openHealDrawer(log) {
   }
 }
 
-async function applyHealPatch() {
+async function applyHealPatch(rerunFailedAfter = false) {
   if (!healTargetLog.value?.id || !healResult.value?.patch?.can_auto_heal) return
   applyingHeal.value = true
   try {
     const res = await tasksApi.applyHealLog(healTargetLog.value.id, {
       patch: healResult.value.patch,
     })
-    ElMessage.success(res.message || '自愈补丁已应用，请重新运行回归验证')
+    ElMessage.success(res.message || '自愈补丁已应用')
     healDrawerVisible.value = false
+    if (rerunFailedAfter && activeTask.value?.id) {
+      await rerunActiveTask(true)
+    }
   } finally {
     applyingHeal.value = false
   }
+}
+
+function jumpEditCase(log) {
+  if (!log?.case_id) return
+  router.push({ path: '/cases', query: { editCaseId: String(log.case_id) } })
+}
+
+async function rerunActiveTask(failedOnly = false) {
+  if (!activeTask.value?.id) return
+  rerunning.value = true
+  try {
+    const res = await tasksApi.rerun(activeTask.value.id, { failed_only: failedOnly })
+    ElMessage.success(res.message || `已提交重跑任务 #${res.task_id}`)
+    await fetchTaskList(false)
+    await selectTask(res.task_id)
+  } finally {
+    rerunning.value = false
+  }
+}
+
+async function deleteActiveTask() {
+  if (!activeTask.value?.id) return
+  const delId = activeTask.value.id
+  await tasksApi.remove(delId)
+  ElMessage.success(`已删除测试报告 #${delId}`)
+  await fetchTaskList(true)
 }
 
 async function openDiffDrawer() {

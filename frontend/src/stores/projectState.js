@@ -1,4 +1,4 @@
-import { reactive } from 'vue'
+import { computed, reactive } from 'vue'
 import { projectsApi } from '../api'
 
 const STORAGE_KEY = 'ai_api_test_current_project_id'
@@ -14,6 +14,33 @@ export const projectState = reactive({
   currentProjectId: loadInitialProjectId(),
   loading: false,
 })
+
+export const authState = reactive({
+  authEnabled: false,
+  guestDemoEnabled: true,
+  allowPublicRegister: true,
+  hasUsers: false,
+  currentUser: null,
+})
+
+export const isReadOnlyViewer = computed(
+  () => String(authState.currentUser?.role || '').toLowerCase() === 'viewer'
+)
+
+export function setCurrentUser(user) {
+  authState.currentUser = user || null
+}
+
+export function setAuthStatus(statusPayload) {
+  if (!statusPayload) return
+  authState.authEnabled = Boolean(statusPayload.auth_enabled)
+  authState.guestDemoEnabled = Boolean(statusPayload.guest_demo_enabled)
+  authState.allowPublicRegister =
+    statusPayload.allow_public_register === undefined
+      ? true
+      : Boolean(statusPayload.allow_public_register)
+  authState.hasUsers = Boolean(statusPayload.has_users)
+}
 
 export function setCurrentProjectId(projectId) {
   projectState.currentProjectId = projectId || null

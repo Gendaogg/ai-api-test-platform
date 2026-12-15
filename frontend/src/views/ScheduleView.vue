@@ -11,7 +11,7 @@
           <el-button
             type="primary"
             :icon="Plus"
-            :disabled="!projectState.currentProjectId || !envs.length"
+            :disabled="!projectState.currentProjectId || !envs.length || isReadOnlyViewer"
             @click="openJobDialog()"
           >
             新建巡检任务
@@ -53,18 +53,33 @@
       </el-table-column>
       <el-table-column label="启用" width="76" align="center">
         <template #default="{ row }">
-          <el-switch :model-value="row.enabled" @change="(val) => toggleEnabled(row, val)" />
+          <el-switch
+            :model-value="row.enabled"
+            :disabled="isReadOnlyViewer"
+            @change="(val) => toggleEnabled(row, val)"
+          />
         </template>
       </el-table-column>
-      <el-table-column label="最近状态" width="125" align="center">
+      <el-table-column label="最近状态" width="165" align="center">
         <template #default="{ row }">
-          <el-tag
-            v-if="row.last_status"
-            :type="row.last_status === 'passed' ? 'success' : 'danger'"
-            size="small"
-          >
-            {{ row.last_status.toUpperCase() }}
-          </el-tag>
+          <template v-if="row.last_status">
+            <el-tag
+              :type="row.last_status === 'passed' ? 'success' : 'danger'"
+              size="small"
+            >
+              {{ row.last_status.toUpperCase() }}
+            </el-tag>
+            <el-button
+              v-if="row.last_task_id"
+              type="primary"
+              link
+              size="small"
+              style="margin-left: 6px"
+              @click="router.push({ path: '/reports', query: { taskId: String(row.last_task_id) } })"
+            >
+              报告 #{{ row.last_task_id }}
+            </el-button>
+          </template>
           <span v-else class="muted">尚未运行</span>
         </template>
       </el-table-column>
@@ -75,20 +90,21 @@
       </el-table-column>
       <el-table-column label="操作" width="235" align="right" fixed="right">
         <template #default="{ row }">
-          <el-button type="primary" link size="small" @click="triggerNow(row)">立即巡检</el-button>
+          <el-button type="primary" link size="small" :disabled="isReadOnlyViewer" @click="triggerNow(row)">立即巡检</el-button>
           <el-button
             v-if="row.alert_channel !== 'none'"
             type="warning"
             link
             size="small"
+            :disabled="isReadOnlyViewer"
             @click="sendTestAlert(row)"
           >
             测试告警
           </el-button>
-          <el-button type="primary" link size="small" @click="openJobDialog(row)">编辑</el-button>
+          <el-button type="primary" link size="small" :disabled="isReadOnlyViewer" @click="openJobDialog(row)">编辑</el-button>
           <el-popconfirm title="确认删除该定时巡检任务？" @confirm="removeJob(row.id)">
             <template #reference>
-              <el-button type="danger" link size="small">删除</el-button>
+              <el-button type="danger" link size="small" :disabled="isReadOnlyViewer">删除</el-button>
             </template>
           </el-popconfirm>
         </template>
@@ -171,10 +187,13 @@
 
 <script setup>
 import { reactive, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import { Plus, Refresh } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import { envsApi, schedulesApi, suitesApi } from '../api'
-import { projectState } from '../stores/projectState'
+import { isReadOnlyViewer, projectState } from '../stores/projectState'
+
+const router = useRouter()
 
 const loading = ref(false)
 const saving = ref(false)

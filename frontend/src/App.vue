@@ -102,6 +102,14 @@
       </el-header>
 
       <el-main class="app-main">
+        <el-alert
+          v-if="isReadOnlyViewer"
+          type="warning"
+          show-icon
+          :closable="false"
+          class="viewer-banner"
+          title="当前处于只读访客演示模式（viewer）：可浏览全站数据、查看报告 Diff 与受限 AI 诊断，环境变量敏感值已脱敏且写操作已锁定"
+        />
         <router-view />
       </el-main>
     </el-container>
@@ -123,8 +131,20 @@
       />
       <el-tabs v-model="authTab">
         <el-tab-pane label="账号登录" name="login" />
-        <el-tab-pane label="注册新账号" name="register" />
+        <el-tab-pane
+          v-if="canShowRegisterTab"
+          label="注册新账号"
+          name="register"
+        />
       </el-tabs>
+      <el-alert
+        v-if="!canShowRegisterTab"
+        type="warning"
+        :closable="false"
+        show-icon
+        style="margin-bottom: 10px"
+        title="服务端已关闭公开注册（ALLOW_PUBLIC_REGISTER=false），请直接登录或使用只读访客模式体验"
+      />
       <el-form label-width="72px" style="margin-top: 8px">
         <el-form-item label="用户名" required>
           <el-input v-model="authForm.username" placeholder="3~64 位字母数字下划线" />
@@ -163,7 +183,7 @@
 </template>
 
 <script setup>
-import { onMounted, onUnmounted, reactive, ref } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import {
   Connection,
@@ -179,13 +199,21 @@ import {
 import { ElMessage } from 'element-plus'
 import { authApi } from './api'
 import { AUTH_TOKEN_KEY } from './api/request'
-import { loadProjects, projectState, setCurrentProjectId } from './stores/projectState'
+import {
+  isReadOnlyViewer,
+  loadProjects,
+  projectState,
+  setAuthStatus,
+  setCurrentProjectId,
+  setCurrentUser,
+} from './stores/projectState'
 
 const route = useRoute()
 
 const authStatus = reactive({
   auth_enabled: false,
   guest_demo_enabled: true,
+  allow_public_register: true,
   has_users: false,
 })
 const currentUser = ref(null)
@@ -194,6 +222,10 @@ const authDialogVisible = ref(false)
 const authTab = ref('login')
 const authSubmitting = ref(false)
 const authForm = reactive({ username: '', password: '' })
+
+const canShowRegisterTab = computed(
+  () => !authStatus.has_users || authStatus.allow_public_register
+)
 
 function handleProjectChange(projectId) {
   setCurrentProjectId(projectId)
@@ -211,7 +243,12 @@ async function initAuthAndProjects() {
   try {
     const st = await authApi.status()
     Object.assign(authStatus, st)
-    if (!st.has_users) authTab.value = 'register'
+    setAuthStatus(st)
+    if (!st.has_users) {
+      authTab.value = 'register'
+    } else if (!st.allow_public_register) {
+      authTab.value = 'login'
+    }
   } catch {
     // 忽略探测异常
   }
@@ -220,12 +257,14 @@ async function initAuthAndProjects() {
   if (hasStoredToken.value || !authStatus.auth_enabled) {
     try {
       currentUser.value = await authApi.me()
+      setCurrentUser(currentUser.value)
       await refreshProjects()
       return
     } catch {
       localStorage.removeItem(AUTH_TOKEN_KEY)
       hasStoredToken.value = false
       currentUser.value = null
+      setCurrentUser(null)
     }
   }
 
@@ -248,6 +287,7 @@ async function submitAuth() {
     localStorage.setItem(AUTH_TOKEN_KEY, res.access_token)
     hasStoredToken.value = true
     currentUser.value = res.user
+    setCurrentUser(res.user)
     authDialogVisible.value = false
     authForm.password = ''
     ElMessage.success(`欢迎，${res.user.username} (${res.user.role})`)
@@ -264,6 +304,7 @@ async function loginAsGuest() {
     localStorage.setItem(AUTH_TOKEN_KEY, res.access_token)
     hasStoredToken.value = true
     currentUser.value = res.user
+    setCurrentUser(res.user)
     authDialogVisible.value = false
     ElMessage.success('已进入只读访客演示模式')
     await refreshProjects()
@@ -276,6 +317,7 @@ function logout() {
   localStorage.removeItem(AUTH_TOKEN_KEY)
   hasStoredToken.value = false
   currentUser.value = null
+  setCurrentUser(null)
   ElMessage.info('已退出登录')
   if (authStatus.auth_enabled) {
     authDialogVisible.value = true
@@ -288,6 +330,7 @@ function onAuthRequired() {
   localStorage.removeItem(AUTH_TOKEN_KEY)
   hasStoredToken.value = false
   currentUser.value = null
+  setCurrentUser(null)
   authDialogVisible.value = true
 }
 
@@ -418,5 +461,9 @@ onUnmounted(() => {
   overflow-y: auto;
   background-color: #f5f7fa;
   padding: 18px 22px;
+}
+
+.viewer-banner {
+  margin-bottom: 14px;
 }
 </style>

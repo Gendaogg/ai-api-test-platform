@@ -1,5 +1,17 @@
 <template>
-  <el-empty v-if="!projectState.currentProjectId" description="请先在顶部选择或创建一个项目" />
+  <el-empty v-if="!projectState.currentProjectId" description="当前暂无项目，可一键初始化内置靶场演示空间快速体验全链路">
+    <div style="display: flex; gap: 10px; justify-content: center">
+      <el-button
+        type="primary"
+        :loading="initializingDemo"
+        :disabled="isReadOnlyViewer"
+        @click="initDemoProject"
+      >
+        一键初始化靶场演示项目
+      </el-button>
+      <el-button @click="router.push('/projects')">去项目与环境管理</el-button>
+    </div>
+  </el-empty>
 
   <div v-else v-loading="loading" class="dashboard-stack">
     <div class="dashboard-toolbar">
@@ -166,6 +178,19 @@
                 </template>
               </el-table-column>
               <el-table-column prop="name" label="名称" min-width="110" show-overflow-tooltip />
+              <el-table-column label="快捷操作" width="88" align="right">
+                <template #default="{ row }">
+                  <el-button
+                    type="primary"
+                    link
+                    size="small"
+                    :disabled="isReadOnlyViewer"
+                    @click="router.push({ path: '/endpoints', query: { aiEndpointId: String(row.endpoint_id) } })"
+                  >
+                    AI 生成
+                  </el-button>
+                </template>
+              </el-table-column>
             </el-table>
           </el-card>
         </el-col>
@@ -178,13 +203,32 @@
 import { ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { Refresh } from '@element-plus/icons-vue'
-import { dashboardApi } from '../api'
-import { projectState } from '../stores/projectState'
+import { ElMessage } from 'element-plus'
+import { dashboardApi, projectsApi } from '../api'
+import {
+  isReadOnlyViewer,
+  loadProjects,
+  projectState,
+  setCurrentProjectId,
+} from '../stores/projectState'
 
 const router = useRouter()
 const days = ref(14)
 const loading = ref(false)
+const initializingDemo = ref(false)
 const dashboard = ref(null)
+
+async function initDemoProject() {
+  initializingDemo.value = true
+  try {
+    const res = await projectsApi.initDemo()
+    setCurrentProjectId(res.project.id)
+    await loadProjects()
+    ElMessage.success(res.message)
+  } finally {
+    initializingDemo.value = false
+  }
+}
 
 async function fetchDashboard() {
   if (!projectState.currentProjectId) {

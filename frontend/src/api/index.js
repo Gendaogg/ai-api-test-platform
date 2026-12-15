@@ -5,12 +5,14 @@ export const projectsApi = {
   create: (data) => request.post('/projects', data),
   update: (projectId, data) => request.put(`/projects/${projectId}`, data),
   remove: (projectId) => request.delete(`/projects/${projectId}`),
+  initDemo: () => request.post('/projects/init-demo'),
 }
 
 export const envsApi = {
   list: (projectId) => request.get(`/projects/${projectId}/envs`),
   create: (projectId, data) => request.post(`/projects/${projectId}/envs`, data),
   update: (projectId, envId, data) => request.put(`/projects/${projectId}/envs/${envId}`, data),
+  clone: (projectId, envId) => request.post(`/projects/${projectId}/envs/${envId}/clone`),
   remove: (projectId, envId) => request.delete(`/projects/${projectId}/envs/${envId}`),
 }
 
@@ -23,6 +25,8 @@ export const endpointsApi = {
     request.post(`/projects/${projectId}/endpoints/diff-swagger`, data),
   importSwagger: (projectId, data) =>
     request.post(`/projects/${projectId}/endpoints/import-swagger`, data),
+  importCurl: (projectId, data) =>
+    request.post(`/projects/${projectId}/endpoints/import-curl`, data),
   probe: (endpointId, data) => request.post(`/endpoints/${endpointId}/probe`, data),
   aiGenerateCases: (endpointId, data = { count: 6 }) =>
     request.post(`/endpoints/${endpointId}/ai-generate-cases`, data),
@@ -34,9 +38,12 @@ export const casesApi = {
     request.get(`/projects/${projectId}/cases/lineage`, { params }),
   applyTopologicalOrder: (projectId, data = {}) =>
     request.post(`/projects/${projectId}/cases/apply-topological-order`, data),
+  debug: (projectId, data) => request.post(`/projects/${projectId}/cases/debug`, data),
+  engineFunctions: () => request.get('/engine/functions'),
   create: (data) => request.post('/cases', data),
   batchCreate: (cases) => request.post('/cases/batch', { cases }),
   batchDelete: (caseIds) => request.post('/cases/batch-delete', { case_ids: caseIds }),
+  clone: (caseId) => request.post(`/cases/${caseId}/clone`),
   update: (caseId, data) => request.put(`/cases/${caseId}`, data),
   remove: (caseId) => request.delete(`/cases/${caseId}`),
 }
@@ -50,13 +57,16 @@ export const suitesApi = {
 }
 
 export const aiApi = {
-  getConfig: () => request.get('/ai/config'),
+  getConfig: (refresh = false) =>
+    request.get('/ai/config', { params: refresh ? { refresh: true } : {} }),
 }
 
 export const tasksApi = {
   listByProject: (projectId) => request.get(`/projects/${projectId}/tasks`),
   run: (data) => request.post('/tasks/run', data),
   runSuites: (data) => request.post('/tasks/run-suites', data),
+  rerun: (taskId, data = { failed_only: false }) => request.post(`/tasks/${taskId}/rerun`, data),
+  remove: (taskId) => request.delete(`/tasks/${taskId}`),
   detail: (taskId) => request.get(`/tasks/${taskId}`),
   diff: (baseTaskId, targetTaskId) =>
     request.get('/tasks/diff', {

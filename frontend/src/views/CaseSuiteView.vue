@@ -68,7 +68,7 @@
           </el-button>
           <el-button
             :icon="Plus"
-            :disabled="!projectState.currentProjectId"
+            :disabled="!projectState.currentProjectId || isReadOnlyViewer"
             @click="openCaseDrawer()"
           >
             新增用例
@@ -83,7 +83,7 @@
                 plain
                 :icon="Delete"
                 :loading="batchDeleting"
-                :disabled="!selectedCaseIds.length"
+                :disabled="!selectedCaseIds.length || isReadOnlyViewer"
               >
                 批量删除 ({{ selectedCaseIds.length }})
               </el-button>
@@ -92,7 +92,7 @@
           <el-button
             :icon="VideoPlay"
             :loading="running"
-            :disabled="!selectedCaseIds.length || !selectedEnvId"
+            :disabled="!selectedCaseIds.length || !selectedEnvId || isReadOnlyViewer"
             @click="runCases(false)"
           >
             运行选中 ({{ selectedCaseIds.length }})
@@ -101,7 +101,7 @@
             type="primary"
             :icon="VideoPlay"
             :loading="running"
-            :disabled="!filteredCases.length || !selectedEnvId"
+            :disabled="!filteredCases.length || !selectedEnvId || isReadOnlyViewer"
             @click="runCases(true)"
           >
             {{ hasActiveFilter ? `运行筛选 (${filteredCases.length})` : `运行全部 (${cases.length})` }}
@@ -124,10 +124,29 @@
         @selection-change="handleSelectionChange"
       >
         <el-table-column type="selection" width="46" :reserve-selection="true" />
-        <el-table-column prop="order_index" label="顺序" width="70" align="center" />
+        <el-table-column prop="order_index" label="顺序" width="66" align="center" />
+        <el-table-column label="启用" width="68" align="center">
+          <template #default="{ row }">
+            <el-switch
+              :model-value="row.enabled !== false"
+              size="small"
+              :disabled="isReadOnlyViewer"
+              @change="(val) => toggleCaseEnabled(row, val)"
+            />
+          </template>
+        </el-table-column>
         <el-table-column label="用例名称" min-width="210" show-overflow-tooltip>
           <template #default="{ row }">
-            <span>{{ row.name }}</span>
+            <span :class="{ 'disabled-case-text': row.enabled === false }">{{ row.name }}</span>
+            <el-tag
+              v-if="row.body_type && row.body_type !== 'json'"
+              type="warning"
+              effect="plain"
+              size="small"
+              style="margin-left: 6px"
+            >
+              {{ String(row.body_type).toUpperCase() }}
+            </el-tag>
             <el-tag
               v-if="row.is_ai_generated"
               type="info"
@@ -169,12 +188,23 @@
             </span>
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="118" align="right" fixed="right">
+        <el-table-column label="操作" width="160" align="right" fixed="right">
           <template #default="{ row }">
-            <el-button type="primary" link size="small" @click="openCaseDrawer(row)">编辑</el-button>
+            <el-button
+              type="primary"
+              link
+              size="small"
+              :disabled="isReadOnlyViewer"
+              @click="cloneCase(row)"
+            >
+              复制
+            </el-button>
+            <el-button type="primary" link size="small" @click="openCaseDrawer(row)">
+              {{ isReadOnlyViewer ? '查看' : '编辑' }}
+            </el-button>
             <el-popconfirm title="确认删除该测试用例？" @confirm="deleteCase(row.id)">
               <template #reference>
-                <el-button type="danger" link size="small">删除</el-button>
+                <el-button type="danger" link size="small" :disabled="isReadOnlyViewer">删除</el-button>
               </template>
             </el-popconfirm>
           </template>
@@ -238,10 +268,74 @@
           </el-col>
         </el-row>
 
-        <el-divider content-position="left">
-          请求参数（支持 <span v-pre>{{token}}</span> 变量与
-          <span v-pre>{{$random_email}} / {{$timestamp}} / {{$uuid_short}}</span> 动态函数）
-        </el-divider>
+        <el-row :gutter="14">
+          <el-col :span="14">
+            <el-form-item label="Body 类型">
+              <el-radio-group v-model="caseForm.body_type" size="small">
+                <el-radio-button value="json">JSON (对象/数组)</el-radio-button>
+                <el-radio-button value="form">Form 表单</el-radio-button>
+                <el-radio-button value="multipart">Multipart 上传</el-radio-button>
+                <el-radio-button value="raw">Raw 文本</el-radio-button>
+              </el-radio-group>
+            </el-form-item>
+          </el-col>
+          <el-col :span="10">
+            <el-form-item label="启用状态">
+              <el-switch
+                v-model="caseForm.enabled"
+                active-text="参与回归"
+                inactive-text="已停用"
+              />
+            </el-form-item>
+          </el-col>
+        </el-row>
+
+        <div class="param-divider-row">
+          <span class="param-divider-title">
+            请求参数（支持 <span v-pre>{{token}}</span> 变量与
+            <span v-pre>{{$random_email}} / {{$timestamp}}</span> 动态函数）
+          </span>
+          <div class="param-divider-actions">
+            <el-popover placement="bottom-end" :width="440" trigger="click">
+              <template #reference>
+                <el-button size="small" plain>变量与动态函数速查</el-button>
+              </template>
+              <div class="helper-popover">
+                <div class="helper-section-title">当前环境可用变量（点击复制）</div>
+                <div v-if="currentEnvVarKeys.length" class="helper-chip-list">
+                  <el-tag
+                    v-for="vKey in currentEnvVarKeys"
+                    :key="vKey"
+                    size="small"
+                    type="success"
+                    effect="plain"
+                    class="clickable-chip"
+                    @click="copyPlaceholder(formatVarChip(vKey))"
+                  >
+                    {{ formatVarChip(vKey) }}
+                  </el-tag>
+                </div>
+                <div v-else class="muted" style="margin-bottom: 8px">当前环境暂无全局变量</div>
+
+                <div class="helper-section-title" style="margin-top: 8px">
+                  内置动态函数（共 {{ engineFunctions.length }} 个，点击复制）
+                </div>
+                <div class="helper-fn-list">
+                  <div
+                    v-for="fn in engineFunctions"
+                    :key="fn.name"
+                    class="helper-fn-row"
+                    @click="copyPlaceholder(fn.syntax)"
+                  >
+                    <span class="mono-text fn-syntax">{{ fn.syntax }}</span>
+                    <span class="muted">{{ fn.description }}</span>
+                  </div>
+                </div>
+              </div>
+            </el-popover>
+            <el-button size="small" plain @click="formatAllCaseJson">格式化 JSON</el-button>
+          </div>
+        </div>
 
         <el-form-item label="Headers">
           <el-input v-model="caseForm.headersText" type="textarea" :rows="2" />
@@ -249,8 +343,13 @@
         <el-form-item label="Query Params">
           <el-input v-model="caseForm.paramsText" type="textarea" :rows="2" />
         </el-form-item>
-        <el-form-item label="JSON Body">
-          <el-input v-model="caseForm.bodyText" type="textarea" :rows="4" />
+        <el-form-item :label="bodyFieldLabel">
+          <el-input
+            v-model="caseForm.bodyText"
+            type="textarea"
+            :rows="4"
+            :placeholder="bodyFieldPlaceholder"
+          />
         </el-form-item>
 
         <el-divider content-position="left">变量提取规则（供下游用例使用）</el-divider>
@@ -330,12 +429,154 @@
             </el-button>
           </div>
         </div>
+
+        <!-- 单步 / 带前置依赖即时同步试跑区（支持未保存草稿，不污染正式历史报告） -->
+        <el-divider content-position="left">即时同步试跑（支持草稿调试，不污染正式报告）</el-divider>
+        <div class="debug-panel">
+          <div class="debug-toolbar">
+            <el-select
+              v-model="debugEnvId"
+              placeholder="选择试跑环境"
+              size="small"
+              style="width: 210px"
+              :disabled="!envs.length"
+            >
+              <el-option
+                v-for="env in envs"
+                :key="env.id"
+                :label="`${env.name} (${env.base_url})`"
+                :value="env.id"
+              />
+            </el-select>
+            <el-switch
+              v-model="debugIncludeDeps"
+              size="small"
+              active-text="自动先跑前置血缘依赖"
+              inactive-text="仅跑当前单步"
+            />
+            <el-button
+              type="success"
+              size="small"
+              :icon="VideoPlay"
+              :loading="debugging"
+              :disabled="!debugEnvId || !caseForm.endpoint_id || isReadOnlyViewer"
+              @click="runCaseDebug"
+            >
+              立即试跑
+            </el-button>
+            <el-button
+              v-if="debugResult"
+              link
+              size="small"
+              type="info"
+              @click="debugResult = null"
+            >
+              清空结果
+            </el-button>
+          </div>
+
+          <div v-if="debugResult" class="debug-result-box">
+            <div class="debug-summary-line">
+              <el-tag
+                :type="debugResult.status === 'passed' ? 'success' : debugResult.status === 'error' ? 'warning' : 'danger'"
+                size="small"
+                effect="light"
+              >
+                {{ debugResult.status.toUpperCase() }}
+              </el-tag>
+              <el-tag v-if="debugResult.target_result?.response_status" size="small" type="info" effect="plain">
+                HTTP {{ debugResult.target_result.response_status }}
+              </el-tag>
+              <span class="muted">总耗时 {{ debugResult.total_duration_ms }} ms</span>
+              <span v-if="debugResult.dependency_count > 0" class="muted">
+                · 自动执行了 {{ debugResult.dependency_count }} 条前置依赖用例
+              </span>
+            </div>
+
+            <div v-if="debugResult.steps.length > 1" class="debug-steps-pills">
+              <el-tag
+                v-for="(st, si) in debugResult.steps"
+                :key="si"
+                size="small"
+                :type="st.status === 'passed' ? 'success' : 'danger'"
+                effect="plain"
+              >
+                {{ st.is_dependency ? `前置${si + 1}: ` : '目标: ' }}{{ st.case_name }}
+                ({{ st.response_status ?? st.status }})
+              </el-tag>
+            </div>
+
+            <el-alert
+              v-if="debugResult.target_result?.error_message"
+              type="error"
+              :closable="false"
+              show-icon
+              :title="debugResult.target_result.error_message"
+              style="margin-top: 8px"
+            />
+
+            <div
+              v-if="Object.keys(debugResult.target_result?.extracted_vars || {}).length"
+              class="debug-vars-row"
+            >
+              <span class="muted">提取变量：</span>
+              <el-tag
+                v-for="(val, key) in debugResult.target_result.extracted_vars"
+                :key="key"
+                size="small"
+                type="success"
+                effect="plain"
+              >
+                {{ key }}={{ val }}
+              </el-tag>
+            </div>
+
+            <el-table
+              v-if="(debugResult.target_result?.assertion_results || []).length"
+              :data="debugResult.target_result.assertion_results"
+              size="small"
+              border
+              style="margin-top: 8px"
+            >
+              <el-table-column label="断言" width="70" align="center">
+                <template #default="{ row }">
+                  <el-tag :type="row.passed ? 'success' : 'danger'" size="small">
+                    {{ row.passed ? '通过' : '失败' }}
+                  </el-tag>
+                </template>
+              </el-table-column>
+              <el-table-column label="规则" min-width="180">
+                <template #default="{ row }">
+                  <span class="mono-text">{{ formatDebugRule(row.rule) }}</span>
+                </template>
+              </el-table-column>
+              <el-table-column label="实际值" width="130" show-overflow-tooltip>
+                <template #default="{ row }">
+                  <span class="mono-text">{{ JSON.stringify(row.actual) }}</span>
+                </template>
+              </el-table-column>
+              <el-table-column prop="message" label="说明" min-width="150" />
+            </el-table>
+
+            <div style="margin-top: 8px">
+              <div class="muted" style="margin-bottom: 4px">目标接口响应体预览：</div>
+              <pre class="debug-code">{{ formatDebugResponseBody(debugResult.target_result?.response_body) }}</pre>
+            </div>
+          </div>
+        </div>
       </el-form>
 
       <template #footer>
         <div class="drawer-footer">
           <el-button @click="drawerVisible = false">取消</el-button>
-          <el-button type="primary" :loading="saving" @click="saveCase">保存用例</el-button>
+          <el-button
+            type="primary"
+            :loading="saving"
+            :disabled="isReadOnlyViewer"
+            @click="saveCase"
+          >
+            保存用例
+          </el-button>
         </div>
       </template>
     </el-drawer>
@@ -362,6 +603,7 @@
               type="primary"
               size="small"
               :loading="applyingTopoOrder"
+              :disabled="isReadOnlyViewer"
               @click="applyTopologicalOrder"
             >
               一键拓扑排序
@@ -429,13 +671,20 @@
               size="small"
               :icon="VideoPlay"
               :loading="runningSuites"
-              :disabled="!selectedSuiteIds.length || !selectedEnvId"
+              :disabled="!selectedSuiteIds.length || !selectedEnvId || isReadOnlyViewer"
               @click="runSelectedSuites"
             >
               并发运行选中套件 ({{ selectedSuiteIds.length }})
             </el-button>
           </div>
-          <el-button size="small" :icon="Plus" @click="openSuiteEditor()">新建套件</el-button>
+          <el-button
+            size="small"
+            :icon="Plus"
+            :disabled="isReadOnlyViewer"
+            @click="openSuiteEditor()"
+          >
+            新建套件
+          </el-button>
         </div>
 
         <el-table
@@ -460,10 +709,18 @@
           <el-table-column label="操作" width="210" align="right">
             <template #default="{ row }">
               <el-button type="primary" link size="small" @click="openLineageDrawer(row)">血缘</el-button>
-              <el-button type="primary" link size="small" @click="openSuiteEditor(row)">编辑</el-button>
+              <el-button
+                type="primary"
+                link
+                size="small"
+                :disabled="isReadOnlyViewer"
+                @click="openSuiteEditor(row)"
+              >
+                编辑
+              </el-button>
               <el-popconfirm title="确认删除该套件（不会删除用例）？" @confirm="deleteSuite(row.id)">
                 <template #reference>
-                  <el-button type="danger" link size="small">删除</el-button>
+                  <el-button type="danger" link size="small" :disabled="isReadOnlyViewer">删除</el-button>
                 </template>
               </el-popconfirm>
             </template>
@@ -494,20 +751,62 @@
               />
             </el-form-item>
             <el-form-item label="包含用例" required>
-              <el-select
-                v-model="suiteForm.caseIds"
-                multiple
-                filterable
-                placeholder="按执行顺序勾选套件内的用例"
-                style="width: 100%"
-              >
-                <el-option
-                  v-for="c in cases"
-                  :key="c.id"
-                  :label="`[#${c.order_index}] ${c.name}`"
-                  :value="c.id"
-                />
-              </el-select>
+              <div class="suite-case-picker">
+                <el-select
+                  v-model="suiteAddCaseId"
+                  filterable
+                  clearable
+                  placeholder="搜索并选择用例添加到套件末尾..."
+                  style="width: 100%"
+                  @change="appendCaseToSuite"
+                >
+                  <el-option
+                    v-for="c in availableCasesForSuite"
+                    :key="c.id"
+                    :label="`[#${c.order_index}] ${c.name}`"
+                    :value="c.id"
+                  />
+                </el-select>
+                <div v-if="suiteForm.caseIds.length" class="suite-ordered-list">
+                  <div
+                    v-for="(cid, idx) in suiteForm.caseIds"
+                    :key="cid"
+                    class="suite-ordered-item"
+                  >
+                    <span class="suite-step-no">{{ idx + 1 }}</span>
+                    <span class="suite-step-name">{{ caseNameById(cid) }}</span>
+                    <div class="suite-step-actions">
+                      <el-button
+                        link
+                        size="small"
+                        :disabled="idx === 0"
+                        @click="moveSuiteCase(idx, -1)"
+                      >
+                        上移
+                      </el-button>
+                      <el-button
+                        link
+                        size="small"
+                        :disabled="idx === suiteForm.caseIds.length - 1"
+                        @click="moveSuiteCase(idx, 1)"
+                      >
+                        下移
+                      </el-button>
+                      <el-button
+                        link
+                        type="danger"
+                        size="small"
+                        @click="suiteForm.caseIds.splice(idx, 1)"
+                      >
+                        移除
+                      </el-button>
+                    </div>
+                  </div>
+                </div>
+                <div v-else class="muted" style="margin-top: 4px">
+                  尚未选择用例，请从上方下拉框添加（支持上移/下移调整执行顺序）
+                </div>
+              </div>
             </el-form-item>
             <div class="drawer-footer">
               <el-button @click="suiteEditorVisible = false">取消</el-button>
@@ -522,12 +821,13 @@
 
 <script setup>
 import { computed, reactive, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { Connection, Delete, FolderOpened, Plus, Search, VideoPlay } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import { casesApi, endpointsApi, envsApi, suitesApi, tasksApi } from '../api'
-import { projectState } from '../stores/projectState'
+import { isReadOnlyViewer, projectState } from '../stores/projectState'
 
+const route = useRoute()
 const router = useRouter()
 
 const loading = ref(false)
@@ -557,6 +857,7 @@ const runningSuites = ref(false)
 const suiteEditorVisible = ref(false)
 const editingSuiteId = ref(null)
 const savingSuite = ref(false)
+const suiteAddCaseId = ref(null)
 const suiteForm = reactive({
   name: '',
   description: '',
@@ -571,6 +872,13 @@ const lineageReport = ref(null)
 const lineageTargetSuite = ref(null)
 const applyingTopoOrder = ref(false)
 
+// V3.0 单步/带依赖即时试跑 + 动态函数速查状态
+const engineFunctions = ref([])
+const debugEnvId = ref(null)
+const debugIncludeDeps = ref(true)
+const debugging = ref(false)
+const debugResult = ref(null)
+
 const drawerVisible = ref(false)
 const editingCaseId = ref(null)
 const caseForm = reactive({
@@ -578,11 +886,46 @@ const caseForm = reactive({
   name: '',
   category: 'functional',
   order_index: 0,
+  enabled: true,
+  body_type: 'json',
   headersText: '{}',
   paramsText: '{}',
   bodyText: '{}',
   extractors: [],
   assertions: [],
+})
+
+const currentEnvVarKeys = computed(() => {
+  const env = envs.value.find((e) => e.id === (debugEnvId.value || selectedEnvId.value))
+  return Object.keys(env?.variables || {})
+})
+
+const bodyFieldLabel = computed(() => {
+  const map = {
+    json: 'JSON Body',
+    form: 'Form 表单 JSON',
+    multipart: 'Multipart 字段 JSON',
+    raw: 'Raw 原始请求体',
+  }
+  return map[caseForm.body_type] || 'JSON Body'
+})
+
+const bodyFieldPlaceholder = computed(() => {
+  if (caseForm.body_type === 'form') {
+    return '键值对 JSON 对象，发送时自动按 application/x-www-form-urlencoded 编码，如 {"grant_type":"password","username":"{{username}}"}'
+  }
+  if (caseForm.body_type === 'multipart') {
+    return 'JSON 对象，普通字段填字符串；文件字段可写 {"file":{"filename":"demo.txt","content":"hello","content_type":"text/plain"}}'
+  }
+  if (caseForm.body_type === 'raw') {
+    return '任意纯文本、XML 或自定义字符串（支持 {{var}} 变量渲染）'
+  }
+  return 'JSON 对象 {} 或 JSON 数组 [...]（GET/DELETE 默认留 {} 不发送）'
+})
+
+const availableCasesForSuite = computed(() => {
+  const chosen = new Set(suiteForm.caseIds)
+  return cases.value.filter((c) => !chosen.has(c.id))
 })
 
 const endpointMap = computed(() => {
@@ -683,10 +1026,36 @@ async function fetchAllProjectData() {
   if (!envList.some((e) => e.id === selectedEnvId.value)) {
     selectedEnvId.value = envList.length > 0 ? envList[0].id : null
   }
+  const qEpId = Number(route.query.endpointId)
+  if (qEpId && epList.some((e) => e.id === qEpId)) {
+    filterEndpointId.value = qEpId
+  }
   await fetchCases()
+
+  const qEditCaseId = Number(route.query.editCaseId)
+  if (qEditCaseId) {
+    const targetCase = cases.value.find((c) => c.id === qEditCaseId)
+    if (targetCase) {
+      router.replace({ path: '/cases' })
+      openCaseDrawer(targetCase)
+    }
+  }
 }
 
 watch(() => projectState.currentProjectId, fetchAllProjectData, { immediate: true })
+
+watch(
+  () => route.query.editCaseId,
+  (newId) => {
+    const cid = Number(newId)
+    if (!cid) return
+    const found = cases.value.find((c) => c.id === cid)
+    if (found) {
+      router.replace({ path: '/cases' })
+      openCaseDrawer(found)
+    }
+  }
+)
 
 function handleSelectionChange(rows) {
   selectedCaseIds.value = rows.map((r) => r.id)
@@ -778,15 +1147,78 @@ function parseExpectedValue(text, operator, type) {
   return { ok: true, value: raw }
 }
 
+function formatVarChip(varName) {
+  return `{{${varName}}}`
+}
+
+async function copyPlaceholder(text) {
+  try {
+    if (window.isSecureContext && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+    } else {
+      const ta = document.createElement('textarea')
+      ta.value = text
+      ta.style.position = 'fixed'
+      ta.style.opacity = '0'
+      document.body.appendChild(ta)
+      ta.select()
+      document.execCommand('copy')
+      document.body.removeChild(ta)
+    }
+    ElMessage.success(`已复制 ${text}`)
+  } catch {
+    ElMessage.warning(`复制失败，请手动复制：${text}`)
+  }
+}
+
+async function ensureEngineFunctionsLoaded() {
+  if (engineFunctions.value.length) return
+  try {
+    engineFunctions.value = await casesApi.engineFunctions()
+  } catch {
+    // 忽略非关键提示加载失败
+  }
+}
+
+function formatAllCaseJson() {
+  try {
+    caseForm.headersText = JSON.stringify(JSON.parse(caseForm.headersText || '{}'), null, 2)
+  } catch {
+    ElMessage.warning('Headers 不是合法 JSON，无法格式化')
+    return
+  }
+  try {
+    caseForm.paramsText = JSON.stringify(JSON.parse(caseForm.paramsText || '{}'), null, 2)
+  } catch {
+    ElMessage.warning('Query Params 不是合法 JSON，无法格式化')
+    return
+  }
+  if (caseForm.body_type !== 'raw') {
+    try {
+      caseForm.bodyText = JSON.stringify(JSON.parse(caseForm.bodyText || '{}'), null, 2)
+    } catch {
+      ElMessage.warning('Body 不是合法 JSON，无法格式化')
+      return
+    }
+  }
+  ElMessage.success('已格式化 JSON')
+}
+
 function openCaseDrawer(row = null) {
   editingCaseId.value = row ? row.id : null
   caseForm.endpoint_id = row ? row.endpoint_id : endpoints.value[0]?.id || null
   caseForm.name = row ? row.name : ''
   caseForm.category = row ? row.category : 'functional'
   caseForm.order_index = row ? row.order_index : (cases.value.length + 1) * 10
+  caseForm.enabled = row ? row.enabled !== false : true
+  caseForm.body_type = row?.body_type || 'json'
   caseForm.headersText = JSON.stringify(row?.request_headers || {}, null, 2)
   caseForm.paramsText = JSON.stringify(row?.request_params || {}, null, 2)
-  caseForm.bodyText = JSON.stringify(row?.request_body || {}, null, 2)
+  if (caseForm.body_type === 'raw' && typeof row?.request_body === 'string') {
+    caseForm.bodyText = row.request_body
+  } else {
+    caseForm.bodyText = JSON.stringify(row?.request_body ?? {}, null, 2)
+  }
   caseForm.extractors = (row?.extractors || []).map((e) => ({
     var_name: e.var_name || '',
     source: e.source || 'body',
@@ -811,6 +1243,9 @@ function openCaseDrawer(row = null) {
       expectedText: '200',
     })
   }
+  debugEnvId.value = selectedEnvId.value || envs.value[0]?.id || null
+  debugResult.value = null
+  ensureEngineFunctionsLoaded()
   drawerVisible.value = true
 }
 
@@ -841,15 +1276,36 @@ function parseJsonObject(text, label) {
   }
 }
 
-async function saveCase() {
+function parseCaseBody(text, bodyType) {
+  if (bodyType === 'raw') {
+    return { ok: true, value: String(text ?? '') }
+  }
+  if (bodyType === 'form' || bodyType === 'multipart') {
+    const obj = parseJsonObject(text, bodyFieldLabel.value)
+    return obj ? { ok: true, value: obj } : { ok: false, value: null }
+  }
+  try {
+    const parsed = JSON.parse(text || '{}')
+    if (typeof parsed !== 'object' || parsed === null) {
+      ElMessage.warning('JSON Body 必须是 JSON 对象 {} 或数组 [...]')
+      return { ok: false, value: null }
+    }
+    return { ok: true, value: parsed }
+  } catch {
+    ElMessage.warning('JSON Body 格式不正确')
+    return { ok: false, value: null }
+  }
+}
+
+function buildCasePayloadFromForm() {
   if (!caseForm.endpoint_id || !caseForm.name.trim()) {
     ElMessage.warning('请选择关联接口并填写用例名称')
-    return
+    return null
   }
   const request_headers = parseJsonObject(caseForm.headersText, 'Headers')
   const request_params = parseJsonObject(caseForm.paramsText, 'Query Params')
-  const request_body = parseJsonObject(caseForm.bodyText, 'JSON Body')
-  if (!request_headers || !request_params || !request_body) return
+  const parsedBody = parseCaseBody(caseForm.bodyText, caseForm.body_type)
+  if (!request_headers || !request_params || !parsedBody.ok) return null
 
   const extractors = caseForm.extractors
     .filter((e) => e.var_name.trim())
@@ -865,12 +1321,12 @@ async function saveCase() {
     const expr = (a.expression || '').trim()
     if (['jsonpath', 'header', 'cookie'].includes(a.type) && !expr) {
       ElMessage.warning(`第 ${i + 1} 条断言（${a.type}）必须填写表达式`)
-      return
+      return null
     }
     const parsedExpected = parseExpectedValue(a.expectedText, a.operator, a.type)
     if (!parsedExpected.ok) {
       ElMessage.warning(`第 ${i + 1} 条断言：${parsedExpected.error}`)
-      return
+      return null
     }
     assertions.push({
       type: a.type,
@@ -880,20 +1336,28 @@ async function saveCase() {
     })
   }
 
+  return {
+    project_id: projectState.currentProjectId,
+    endpoint_id: caseForm.endpoint_id,
+    name: caseForm.name.trim(),
+    category: caseForm.category,
+    order_index: caseForm.order_index,
+    enabled: Boolean(caseForm.enabled),
+    body_type: caseForm.body_type || 'json',
+    request_headers,
+    request_params,
+    request_body: parsedBody.value,
+    extractors,
+    assertions,
+  }
+}
+
+async function saveCase() {
+  const payload = buildCasePayloadFromForm()
+  if (!payload) return
+
   saving.value = true
   try {
-    const payload = {
-      project_id: projectState.currentProjectId,
-      endpoint_id: caseForm.endpoint_id,
-      name: caseForm.name.trim(),
-      category: caseForm.category,
-      order_index: caseForm.order_index,
-      request_headers,
-      request_params,
-      request_body,
-      extractors,
-      assertions,
-    }
     if (editingCaseId.value) {
       await casesApi.update(editingCaseId.value, payload)
       ElMessage.success('用例已更新')
@@ -906,6 +1370,85 @@ async function saveCase() {
   } finally {
     saving.value = false
   }
+}
+
+async function runCaseDebug() {
+  if (!debugEnvId.value) {
+    ElMessage.warning('请先选择试跑环境')
+    return
+  }
+  const formPayload = buildCasePayloadFromForm()
+  if (!formPayload) return
+
+  debugging.value = true
+  try {
+    debugResult.value = await casesApi.debug(projectState.currentProjectId, {
+      env_id: debugEnvId.value,
+      endpoint_id: formPayload.endpoint_id,
+      case_id: editingCaseId.value,
+      name: formPayload.name,
+      body_type: formPayload.body_type,
+      request_headers: formPayload.request_headers,
+      request_params: formPayload.request_params,
+      request_body: formPayload.request_body,
+      extractors: formPayload.extractors,
+      assertions: formPayload.assertions,
+      include_dependencies: debugIncludeDeps.value,
+    })
+  } finally {
+    debugging.value = false
+  }
+}
+
+function formatDebugRule(rule) {
+  if (!rule) return '-'
+  const target = rule.expression ? `${rule.type}(${rule.expression})` : rule.type
+  const expected = rule.expected !== undefined ? ` ${JSON.stringify(rule.expected)}` : ''
+  return `${target} ${rule.operator}${expected}`
+}
+
+function formatDebugResponseBody(body) {
+  if (!body) return '(空)'
+  try {
+    return JSON.stringify(JSON.parse(body), null, 2)
+  } catch {
+    return body
+  }
+}
+
+async function toggleCaseEnabled(row, enabled) {
+  await casesApi.update(row.id, { enabled })
+  row.enabled = enabled
+  ElMessage.success(enabled ? `已启用「${row.name}」` : `已停用「${row.name}」（全量回归将跳过）`)
+}
+
+async function cloneCase(row) {
+  const cloned = await casesApi.clone(row.id)
+  ElMessage.success(`已克隆用例「${cloned.name}」`)
+  await fetchCases()
+}
+
+function caseNameById(caseId) {
+  const found = cases.value.find((c) => c.id === caseId)
+  return found ? `[#${found.order_index}] ${found.name}` : `用例 #${caseId}`
+}
+
+function appendCaseToSuite(caseId) {
+  if (!caseId) return
+  if (!suiteForm.caseIds.includes(caseId)) {
+    suiteForm.caseIds.push(caseId)
+  }
+  suiteAddCaseId.value = null
+}
+
+function moveSuiteCase(idx, delta) {
+  const target = idx + delta
+  if (target < 0 || target >= suiteForm.caseIds.length) return
+  const list = [...suiteForm.caseIds]
+  const tmp = list[idx]
+  list[idx] = list[target]
+  list[target] = tmp
+  suiteForm.caseIds = list
 }
 
 async function deleteCase(caseId) {
@@ -1149,5 +1692,173 @@ async function applyTopologicalOrder() {
 .suite-editor-card {
   margin-top: 8px;
   background: #f9fafb;
+}
+
+.disabled-case-text {
+  color: #9ca3af;
+  text-decoration: line-through;
+}
+
+.param-divider-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 14px 0 12px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid #e5e7eb;
+}
+
+.param-divider-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: #374151;
+}
+
+.param-divider-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.helper-popover {
+  max-height: 360px;
+  overflow-y: auto;
+}
+
+.helper-section-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #111827;
+  margin-bottom: 6px;
+}
+
+.helper-chip-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.clickable-chip {
+  cursor: pointer;
+}
+
+.helper-fn-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.helper-fn-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.helper-fn-row:hover {
+  background: #f3f4f6;
+}
+
+.fn-syntax {
+  font-size: 12px;
+  color: #2563eb;
+}
+
+.debug-panel {
+  border: 1px solid #e5e7eb;
+  border-radius: 8px;
+  padding: 12px;
+  background: #f9fafb;
+}
+
+.debug-toolbar,
+.debug-summary-line,
+.debug-steps-pills,
+.debug-vars-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.debug-result-box {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed #d1d5db;
+}
+
+.debug-steps-pills,
+.debug-vars-row {
+  margin-top: 8px;
+}
+
+.debug-code {
+  margin: 0;
+  padding: 10px;
+  background: #111827;
+  color: #e5e7eb;
+  border-radius: 6px;
+  font-size: 12px;
+  max-height: 220px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.suite-case-picker {
+  width: 100%;
+}
+
+.suite-ordered-list {
+  margin-top: 8px;
+  border: 1px solid #e5e7eb;
+  border-radius: 6px;
+  background: #ffffff;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.suite-ordered-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid #f3f4f6;
+  font-size: 12.5px;
+}
+
+.suite-ordered-item:last-child {
+  border-bottom: none;
+}
+
+.suite-step-no {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: #eff6ff;
+  color: #2563eb;
+  font-weight: 600;
+  font-size: 11px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.suite-step-name {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.suite-step-actions {
+  display: flex;
+  gap: 4px;
+  flex-shrink: 0;
 }
 </style>

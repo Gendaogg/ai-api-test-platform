@@ -10,22 +10,38 @@
             :prefix-icon="Search"
             style="width: 240px"
           />
-          <el-select v-model="filterMethod" placeholder="全部方法" clearable style="width: 120px">
+          <el-select v-model="filterMethod" placeholder="全部方法" clearable style="width: 115px">
             <el-option v-for="m in ['GET', 'POST', 'PUT', 'DELETE', 'PATCH']" :key="m" :value="m" />
+          </el-select>
+          <el-select
+            v-model="filterTag"
+            placeholder="全部分组标签"
+            clearable
+            filterable
+            style="width: 150px"
+          >
+            <el-option v-for="t in availableTags" :key="t" :label="t" :value="t" />
           </el-select>
         </div>
 
         <div class="toolbar-right">
           <el-button
             :icon="MagicStick"
-            :disabled="!selectedEndpoints.length"
+            :disabled="!selectedEndpoints.length || isReadOnlyViewer"
             @click="openBatchAiDrawer"
           >
             批量 AI 生成 ({{ selectedEndpoints.length }})
           </el-button>
           <el-button
+            :icon="DocumentCopy"
+            :disabled="!projectState.currentProjectId || isReadOnlyViewer"
+            @click="openCurlDialog"
+          >
+            导入 cURL
+          </el-button>
+          <el-button
             :icon="Upload"
-            :disabled="!projectState.currentProjectId"
+            :disabled="!projectState.currentProjectId || isReadOnlyViewer"
             @click="openSwaggerDialog"
           >
             导入文档
@@ -33,7 +49,7 @@
           <el-button
             type="primary"
             :icon="Plus"
-            :disabled="!projectState.currentProjectId"
+            :disabled="!projectState.currentProjectId || isReadOnlyViewer"
             @click="openEndpointDialog()"
           >
             新增接口
@@ -69,8 +85,41 @@
             <span class="mono-text">{{ row.path }}</span>
           </template>
         </el-table-column>
-        <el-table-column prop="name" label="接口名称" min-width="190" show-overflow-tooltip />
-        <el-table-column prop="description" label="业务说明" min-width="200" show-overflow-tooltip>
+        <el-table-column prop="name" label="接口名称 / 分组" min-width="200">
+          <template #default="{ row }">
+            <div class="ep-name-cell">
+              <span>{{ row.name }}</span>
+              <div v-if="(row.tags || []).length" class="ep-tag-list">
+                <el-tag
+                  v-for="tag in row.tags"
+                  :key="tag"
+                  size="small"
+                  type="info"
+                  effect="plain"
+                  style="cursor: pointer"
+                  @click="filterTag = tag"
+                >
+                  {{ tag }}
+                </el-tag>
+              </div>
+            </div>
+          </template>
+        </el-table-column>
+        <el-table-column label="用例数" width="88" align="center">
+          <template #default="{ row }">
+            <el-button
+              v-if="row.case_count > 0"
+              type="success"
+              link
+              size="small"
+              @click="router.push({ path: '/cases', query: { endpointId: String(row.id) } })"
+            >
+              {{ row.case_count }} 条
+            </el-button>
+            <el-tag v-else type="warning" effect="plain" size="small">0 条</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column prop="description" label="业务说明" min-width="180" show-overflow-tooltip>
           <template #default="{ row }">
             <span class="desc-text">{{ row.description || '-' }}</span>
           </template>
@@ -82,16 +131,23 @@
               plain
               size="small"
               :icon="MagicStick"
+              :disabled="isReadOnlyViewer"
               @click="openAiDrawer(row)"
             >
               AI 生成用例
             </el-button>
-            <el-button type="primary" link size="small" @click="openEndpointDialog(row)">
+            <el-button
+              type="primary"
+              link
+              size="small"
+              :disabled="isReadOnlyViewer"
+              @click="openEndpointDialog(row)"
+            >
               编辑
             </el-button>
             <el-popconfirm title="确认删除该接口及关联用例？" @confirm="deleteEndpoint(row.id)">
               <template #reference>
-                <el-button type="danger" link size="small">删除</el-button>
+                <el-button type="danger" link size="small" :disabled="isReadOnlyViewer">删除</el-button>
               </template>
             </el-popconfirm>
           </template>
@@ -128,6 +184,19 @@
         <el-form-item label="接口路径" required>
           <el-input v-model="epForm.path" placeholder="例如：/api/mock-target/orders/1001" />
         </el-form-item>
+        <el-form-item label="分组标签">
+          <el-select
+            v-model="epForm.tags"
+            multiple
+            filterable
+            allow-create
+            default-first-option
+            placeholder="输入或选择接口分组标签（如 Auth、Orders）"
+            style="width: 100%"
+          >
+            <el-option v-for="t in availableTags" :key="t" :label="t" :value="t" />
+          </el-select>
+        </el-form-item>
         <el-form-item label="业务说明">
           <el-input
             v-model="epForm.description"
@@ -149,6 +218,64 @@
       <template #footer>
         <el-button @click="endpointDialogVisible = false">取消</el-button>
         <el-button type="primary" :loading="submitting" @click="saveEndpoint">保存</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 粘贴 cURL 一键导入弹窗 -->
+    <el-dialog
+      v-model="curlDialogVisible"
+      title="粘贴 cURL 命令导入接口与用例"
+      width="660px"
+    >
+      <div class="swagger-tip">
+        <span>支持 Chrome DevTools / Postman / Swagger 复制的 cURL（自动识别 JSON / Form / Multipart / Cookie / Basic Auth）：</span>
+        <el-button type="primary" link @click="fillSampleCurl">填入演示 cURL</el-button>
+      </div>
+      <el-form label-width="112px">
+        <el-form-item label="cURL 命令" required>
+          <el-input
+            v-model="curlForm.curl_command"
+            type="textarea"
+            :rows="7"
+            placeholder="curl -X POST 'http://127.0.0.1:8000/api/mock-target/login' -H 'Content-Type: application/json' --data-raw '{&quot;username&quot;:&quot;tester01&quot;,&quot;password&quot;:&quot;123456&quot;}'"
+          />
+        </el-form-item>
+        <el-form-item label="接口名称">
+          <el-input v-model="curlForm.name" placeholder="可选，留空自动使用 Method + Path" />
+        </el-form-item>
+        <el-form-item label="分组标签">
+          <el-select
+            v-model="curlForm.tags"
+            multiple
+            filterable
+            allow-create
+            default-first-option
+            placeholder="默认归入 cURL 分组"
+            style="width: 100%"
+          >
+            <el-option v-for="t in availableTags" :key="t" :label="t" :value="t" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="同步生成用例">
+          <el-switch
+            v-model="curlForm.create_case"
+            active-text="同时生成可执行正向用例"
+            inactive-text="仅导入接口定义"
+          />
+        </el-form-item>
+        <el-form-item label="重复接口策略">
+          <el-switch
+            v-model="curlForm.overwrite"
+            active-text="覆盖已有同路径接口"
+            inactive-text="复用已有接口"
+          />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="curlDialogVisible = false">取消</el-button>
+        <el-button type="primary" :loading="curlImporting" @click="submitCurlImport">
+          解析并导入
+        </el-button>
       </template>
     </el-dialog>
 
@@ -320,6 +447,33 @@
             >
               Key: {{ aiConfig.api_key_masked }}
             </el-tag>
+            <el-tooltip
+              v-if="aiConfig.models_fetch_error"
+              :content="aiConfig.models_fetch_error"
+              placement="top"
+            >
+              <el-tag type="warning" effect="plain" size="small">
+                本地兜底 ({{ aiConfig.available_models?.length || 0 }})
+              </el-tag>
+            </el-tooltip>
+            <el-tag
+              v-else
+              :type="aiConfig.models_source === 'env_fallback' ? 'info' : 'success'"
+              effect="plain"
+              size="small"
+            >
+              {{ modelSourceLabel(aiConfig) }}
+            </el-tag>
+            <el-button
+              size="small"
+              link
+              type="primary"
+              :icon="Refresh"
+              :loading="refreshingModels"
+              @click="refreshAiModels"
+            >
+              刷新模型
+            </el-button>
           </div>
           <div class="ai-target-line">
             <el-tag :type="methodTagType(aiTargetEndpoint.method)" effect="light" size="small">
@@ -591,6 +745,34 @@
             >
               Key: {{ aiConfig.api_key_masked }}
             </el-tag>
+            <el-tooltip
+              v-if="aiConfig.models_fetch_error"
+              :content="aiConfig.models_fetch_error"
+              placement="top"
+            >
+              <el-tag type="warning" effect="plain" size="small">
+                本地兜底 ({{ aiConfig.available_models?.length || 0 }})
+              </el-tag>
+            </el-tooltip>
+            <el-tag
+              v-else
+              :type="aiConfig.models_source === 'env_fallback' ? 'info' : 'success'"
+              effect="plain"
+              size="small"
+            >
+              {{ modelSourceLabel(aiConfig) }}
+            </el-tag>
+            <el-button
+              size="small"
+              link
+              type="primary"
+              :icon="Refresh"
+              :loading="refreshingModels"
+              :disabled="batchRunning"
+              @click="refreshAiModels"
+            >
+              刷新模型
+            </el-button>
             <span class="muted">受控并发度：2（防止限流与网关超时，仅预览不直接入库）</span>
           </div>
 
@@ -797,12 +979,22 @@
 
 <script setup>
 import { computed, nextTick, reactive, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
-import { MagicStick, Plus, Search, Upload, UploadFilled, VideoPlay } from '@element-plus/icons-vue'
+import { useRoute, useRouter } from 'vue-router'
+import {
+  DocumentCopy,
+  MagicStick,
+  Plus,
+  Refresh,
+  Search,
+  Upload,
+  UploadFilled,
+  VideoPlay,
+} from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import { aiApi, casesApi, endpointsApi, envsApi } from '../api'
-import { loadProjects, projectState } from '../stores/projectState'
+import { isReadOnlyViewer, loadProjects, projectState } from '../stores/projectState'
 
+const route = useRoute()
 const router = useRouter()
 
 const endpoints = ref([])
@@ -811,6 +1003,7 @@ const submitting = ref(false)
 
 const keyword = ref('')
 const filterMethod = ref('')
+const filterTag = ref('')
 const currentPage = ref(1)
 const pageSize = ref(10)
 const endpointTableRef = ref(null)
@@ -822,10 +1015,21 @@ const epForm = reactive({
   name: '',
   method: 'GET',
   path: '',
+  tags: [],
   description: '',
   headersText: '{}',
   paramsText: '{}',
   bodyText: '{}',
+})
+
+const curlDialogVisible = ref(false)
+const curlImporting = ref(false)
+const curlForm = reactive({
+  curl_command: '',
+  name: '',
+  tags: ['cURL'],
+  create_case: true,
+  overwrite: false,
 })
 
 const swaggerDialogVisible = ref(false)
@@ -852,6 +1056,7 @@ const probing = ref(false)
 const showProbeParams = ref(false)
 const manualProbeResult = ref(null)
 const aiConfig = ref(null)
+const refreshingModels = ref(false)
 const projectEnvs = ref([])
 const probeParamsForm = reactive({
   headersText: '{}',
@@ -906,15 +1111,26 @@ const totalBatchSelectedCases = computed(() => {
   return list
 })
 
+const availableTags = computed(() => {
+  const tagSet = new Set()
+  for (const ep of endpoints.value) {
+    for (const t of ep.tags || []) {
+      if (t) tagSet.add(t)
+    }
+  }
+  return Array.from(tagSet).sort()
+})
+
 const filteredEndpoints = computed(() => {
   const kw = keyword.value.trim().toLowerCase()
   return endpoints.value.filter((ep) => {
     const matchMethod = !filterMethod.value || ep.method === filterMethod.value
+    const matchTag = !filterTag.value || (ep.tags || []).includes(filterTag.value)
     const matchKw =
       !kw ||
       ep.name.toLowerCase().includes(kw) ||
       ep.path.toLowerCase().includes(kw)
-    return matchMethod && matchKw
+    return matchMethod && matchTag && matchKw
   })
 })
 
@@ -923,7 +1139,7 @@ const pagedEndpoints = computed(() => {
   return filteredEndpoints.value.slice(start, start + pageSize.value)
 })
 
-watch([keyword, filterMethod], () => {
+watch([keyword, filterMethod, filterTag], () => {
   currentPage.value = 1
 })
 
@@ -961,6 +1177,14 @@ async function fetchEndpoints() {
   loading.value = true
   try {
     endpoints.value = await endpointsApi.list(projectState.currentProjectId)
+    const aiEpId = Number(route.query.aiEndpointId)
+    if (aiEpId && !isReadOnlyViewer.value) {
+      const target = endpoints.value.find((e) => e.id === aiEpId)
+      if (target) {
+        router.replace({ path: '/endpoints' })
+        openAiDrawer(target)
+      }
+    }
   } finally {
     loading.value = false
   }
@@ -973,18 +1197,61 @@ function openEndpointDialog(row = null) {
   epForm.name = row ? row.name : ''
   epForm.method = row ? row.method : 'GET'
   epForm.path = row ? row.path : ''
+  epForm.tags = row ? [...(row.tags || [])] : []
   epForm.description = row ? row.description || '' : ''
   epForm.headersText = JSON.stringify(row?.headers_schema || {}, null, 2)
   epForm.paramsText = JSON.stringify(row?.params_schema || {}, null, 2)
-  epForm.bodyText = JSON.stringify(row?.body_schema || {}, null, 2)
+  epForm.bodyText = JSON.stringify(row?.body_schema ?? {}, null, 2)
   endpointDialogVisible.value = true
 }
 
-function parseJsonOrWarn(text, fieldName) {
+function openCurlDialog() {
+  curlForm.curl_command = ''
+  curlForm.name = ''
+  curlForm.tags = ['cURL']
+  curlForm.create_case = true
+  curlForm.overwrite = false
+  curlDialogVisible.value = true
+}
+
+function fillSampleCurl() {
+  curlForm.curl_command = `curl -X POST 'http://127.0.0.1:8000/api/mock-target/login' \\
+  -H 'Content-Type: application/json' \\
+  --data-raw '{"username":"tester01","password":"123456"}'`
+  curlForm.name = '靶场登录 (cURL)'
+}
+
+async function submitCurlImport() {
+  if (!curlForm.curl_command.trim()) {
+    ElMessage.warning('请先粘贴 cURL 命令')
+    return
+  }
+  curlImporting.value = true
+  try {
+    const res = await endpointsApi.importCurl(projectState.currentProjectId, {
+      curl_command: curlForm.curl_command.trim(),
+      name: curlForm.name.trim() || null,
+      tags: curlForm.tags,
+      create_case: curlForm.create_case,
+      overwrite: curlForm.overwrite,
+    })
+    ElMessage.success(res.message)
+    curlDialogVisible.value = false
+    await fetchEndpoints()
+  } finally {
+    curlImporting.value = false
+  }
+}
+
+function parseJsonOrWarn(text, fieldName, allowArray = false) {
   try {
     const parsed = JSON.parse(text || '{}')
-    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-      ElMessage.warning(`${fieldName} 必须是 JSON 对象（例如 {}）`)
+    if (typeof parsed !== 'object' || parsed === null || (!allowArray && Array.isArray(parsed))) {
+      ElMessage.warning(
+        allowArray
+          ? `${fieldName} 必须是 JSON 对象或数组（例如 {} 或 []）`
+          : `${fieldName} 必须是 JSON 对象（例如 {}）`
+      )
       return null
     }
     return parsed
@@ -1001,7 +1268,7 @@ async function saveEndpoint() {
   }
   const headers_schema = parseJsonOrWarn(epForm.headersText, 'Headers JSON')
   const params_schema = parseJsonOrWarn(epForm.paramsText, 'Params JSON')
-  const body_schema = parseJsonOrWarn(epForm.bodyText, 'Body JSON')
+  const body_schema = parseJsonOrWarn(epForm.bodyText, 'Body JSON', true)
   if (!headers_schema || !params_schema || !body_schema) return
 
   submitting.value = true
@@ -1010,6 +1277,7 @@ async function saveEndpoint() {
       name: epForm.name.trim(),
       method: epForm.method,
       path: epForm.path.trim(),
+      tags: epForm.tags,
       description: epForm.description.trim() || null,
       headers_schema,
       params_schema,
@@ -1139,6 +1407,32 @@ function formatProbeBody(sample) {
   return JSON.stringify(sample, null, 2)
 }
 
+function modelSourceLabel(cfg) {
+  const cnt = cfg?.available_models?.length || 0
+  if (cfg?.models_source === 'remote') return `已自动拉取 ${cnt} 个模型`
+  if (cfg?.models_source === 'cache') return `远程模型缓存 (${cnt})`
+  return `本地配置 (${cnt})`
+}
+
+async function refreshAiModels() {
+  refreshingModels.value = true
+  try {
+    const cfg = await aiApi.getConfig(true)
+    aiConfig.value = cfg
+    if (!aiForm.model) aiForm.model = cfg.default_model
+    if (!batchForm.model) batchForm.model = cfg.default_model
+    if (cfg.models_source === 'remote') {
+      ElMessage.success(`已从接入点拉取 ${cfg.available_models.length} 个可用模型`)
+    } else if (cfg.models_fetch_error) {
+      ElMessage.warning(cfg.models_fetch_error)
+    } else {
+      ElMessage.info('未配置有效 API Key，已使用本地模型列表')
+    }
+  } finally {
+    refreshingModels.value = false
+  }
+}
+
 async function openAiDrawer(endpoint) {
   aiTargetEndpoint.value = endpoint
   aiForm.count = 6
@@ -1172,7 +1466,7 @@ async function openAiDrawer(endpoint) {
 async function runManualProbe() {
   if (!aiTargetEndpoint.value || !aiForm.probeEnvId) return
   const headers = parseJsonOrWarn(probeParamsForm.headersText, '试跑 Headers JSON')
-  const body = parseJsonOrWarn(probeParamsForm.bodyText, '试跑 Body JSON')
+  const body = parseJsonOrWarn(probeParamsForm.bodyText, '试跑 Body JSON', true)
   if (!headers || !body) return
 
   probing.value = true
@@ -1707,5 +2001,17 @@ async function saveSelectedBatchCases() {
   padding: 0;
   color: #4b5563;
   font-size: 12px;
+}
+
+.ep-name-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ep-tag-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
 }
 </style>
