@@ -1,30 +1,32 @@
 # AI 驱动的轻量级接口自动化测试平台
 
-一个面向测试开发（SDET）工程实践的轻量级接口自动化与质量效能平台，围绕 **用例编写耗时、多接口链式依赖难维护、失败排查成本高** 三大核心痛点，打通 **多格式接口文档契约导入（OpenAPI YAML/JSON & Postman）→ 白盒试跑 / 受控并发批量 AI 生成三类结构化用例 → 链式变量传递与多维断言 → 异步任务调度与报告 → AI 根因诊断缓存 → Docker 一键上云与 CI/CD Webhook 联动** 全链路闭环。
+一个面向测试开发（SDET）工程实践的轻量级接口自动化与质量效能平台，围绕 **用例编写耗时、多接口链式依赖难维护、失败排查成本高** 三大核心痛点，打通 **多格式接口文档契约导入（OpenAPI YAML/JSON、Postman、cURL）→ 白盒试跑 / 受控并发批量 AI 生成三类结构化用例 → 链式变量传递、单步带依赖调试与多协议多维断言 → 异步任务调度、报告重跑与 Diff → AI 根因诊断缓存与自愈 → Docker 一键上云与 CI/CD Webhook 联动** 全链路闭环。
 
 ---
 
 ## 核心特性
 
-- **纯 Python 可测执行引擎（`backend/app/engine/`）**：与 FastAPI / SQLAlchemy 彻底解耦，配备 **74 条 `pytest` 单元测试**（零警告，含 `httpx.MockTransport` 零网络链式/并发单测）：
-  - **两层变量上下文与 13 个内置动态函数**：支持 `runtime_vars > suite_vars > env_vars` 优先级、纯占位符保留原数据类型（`int`/`bool`/`list`/`dict`）、断言动态期望值渲染，以及零 `eval` 白名单动态函数（`{{$random_email}}`、`{{$uuid_short}}`、`{{$timestamp}}`、`{{$random_int}}`、`{{$hmac_sha256(secret, msg)}}` 等，彻底消除回归注册 409 冲突）。
+- **纯 Python 可测执行引擎（`backend/app/engine/`）**：与 FastAPI / SQLAlchemy 彻底解耦（含架构红线自动守卫单测），配备 **85 条 `pytest` 单元测试**（零警告，含 `httpx.MockTransport` 零网络链式/多协议/并发单测）：
+  - **两层变量上下文与 13 个内置动态函数**：支持 `runtime_vars > suite_vars > env_vars` 优先级、纯占位符保留原数据类型（`int`/`bool`/`list`/`dict`）、断言动态期望值渲染，以及零 `eval` 白名单动态函数（`{{$random_email}}`、`{{$uuid_short}}`、`{{$timestamp}}`、`{{$random_int}}`、`{{$hmac_sha256(secret, msg)}}` 等，彻底消除回归注册 409 冲突）；前端用例编辑区内置「变量与动态函数速查」一键复制面板。
+  - **多协议请求体与环境级执行控制**：完整支持 `json`（JSON 对象 `{}` 与顶层数组 `[]`）、`form`（`application/x-www-form-urlencoded`）、`multipart`（字段与文件上传，自动生成 boundary）及 `raw`（纯文本/XML）四类请求体；支持环境级 `default_headers`（单用例大小写不敏感覆盖）、自定义超时（1~120s）与 `verify_ssl` 开关（适配内网自签名 HTTPS）。
   - **多源变量提取器**：支持 `body`（JSONPath）、`header`（大小写不敏感）、`cookie`（直接解析 `Set-Cookie`，解决局域网明文 HTTP 下带 `Secure` 标记的 Cookie 鉴权难题）与 `status_code`。
   - **多维度严格断言器（6 维度 × 12 操作符）**：支持 `status_code` / `jsonpath` / `header` / `cookie` / `json_schema` / `response_time` 与 `eq`/`neq`/`contains`/`exists`/`in`/`regex`/`lt`/`gt`/`length_eq`/`length_gt`/`length_lt`/`schema`，规避 Python `True == 1`、`True in [1, 2]` 与空串误判。
-  - **测试套件隔离并发与变量血缘 DAG 分析**：支持多测试套件受控线程池并发（套件内串行保依赖，套件间上下文与连接池彻底隔离）；内置纯 Python 静态血缘扫描（`lineage.py`）与 Kahn 稳定拓扑排序，执行前自动暴露断链/顺序倒置/循环依赖并一键重排。
-  - **双防线敏感信息脱敏（`sanitizer.py`）**：真实请求与运行时上下文保持明文，落库快照（`request_snapshot`/`response_body`/`extracted_vars`）与外发大模型/JUnit XML 前强制脱敏，同时保留 `Bearer` 方案名与 `Set-Cookie` 安全属性。
-- **全格式接口文档契约导入与变更 Diff 影响面分析**：
-  - 自动识别 **OpenAPI 3.0/3.1（YAML / JSON）**、**Swagger 2.0（YAML / JSON）** 与 **Postman Collection v2.1（JSON）**，支持 **拖拽上传文件 / 粘贴文本 / 远程 URL** 三种入口。
-  - 完整提取 AI 友好契约（`$ref` 防环展开、`servers`/`basePath`、`securitySchemes`、`responses` 与字段校验约束）；导入前支持只读 **OpenAPI 变更 Diff 预览**，精准标出新增、破坏性变更、废弃接口及其受影响的存量用例。
-- **数据驱动的可控 AI 测试能力（兼容阿里云百炼 / DeepSeek / OpenAI）**：
+  - **测试套件隔离并发、变量血缘 DAG 分析与带依赖即时试跑**：支持多测试套件受控线程池并发（套件内串行保依赖，套件间上下文与连接池彻底隔离）；内置纯 Python 静态血缘扫描（`lineage.py`）、Kahn 稳定拓扑排序与上游依赖链递归解析，既能在执行前自动暴露断链/倒置/循环依赖并一键重排，也能在用例编辑抽屉内**同步即时试跑未保存草稿（自动先跑前置登录/提取依赖，且不污染正式报告）**。
+  - **双防线敏感信息脱敏（`sanitizer.py`）**：真实请求与运行时上下文保持明文，落库快照（`request_snapshot`/`response_body`/`extracted_vars`）与外发大模型/JUnit XML 前强制脱敏，同时保留 `Bearer` 方案名与 `Set-Cookie` 安全属性；环境变量中的 `password`/`token`/`secret`/`api_key` 等敏感键对 `viewer` 访客在服务端强制脱敏，管理端列表默认掩码展示并支持按需切换明文。
+- **全格式接口文档契约导入、cURL 导入、标签分组与变更 Diff**：
+  - 自动识别 **OpenAPI 3.0/3.1（YAML / JSON）**、**Swagger 2.0（YAML / JSON）** 与 **Postman Collection v2.1（JSON）**，支持 **拖拽上传文件 / 粘贴文本 / 远程 URL** 三种入口；另内置纯 Python **cURL 解析器（`curl_parser.py`）**，支持直接粘贴浏览器 DevTools / Postman 的 cURL 命令一键导入接口并生成可执行正向用例。
+  - 完整提取 AI 友好契约（`$ref` 防环展开、`servers`/`basePath`、`securitySchemes`、`responses`、字段校验约束与 `tags`/目录分组），接口列表聚合展示关联用例数并支持按分组筛选与下钻；导入前支持只读 **OpenAPI 变更 Diff 预览**，精准标出新增、破坏性变更、废弃接口及其受影响的存量用例。
+- **数据驱动的可控 AI 测试能力（兼容阿里云百炼 / DeepSeek / OpenAI / OneAPI / Ollama）**：
+  - **自动动态拉取可用模型列表**：根据 `.env` 中的 `LLM_BASE_URL` 与 `LLM_API_KEY` 自动请求 OpenAI 兼容 `/models` 接口动态获取可用对话模型（内置 5 分钟内存 TTL 缓存、自动过滤 `embedding`/`rerank`/`tts`/`whisper`/`dall-e` 等非对话模型、SSRF 校验与上游不支持时的 `.env` 优雅降级），前端支持查看来源状态与一键刷新模型列表。
   - **结构化强校验与自修复重试**：Prompt 枚举与防幻觉红线 + JSON Mode + Pydantic 强校验 + 错因回传重试（最多 2 次）+ Human-in-the-loop 人工勾选入库。
-  - **白盒试跑与受控并发批量生成**：自动注入项目规范、`available_env_vars`（仅键名）与 `project_path_vars`；支持试跑采样真实响应后再喂给 AI，以及并发度为 2 的批量生成队列。
-  - **单用例诊断 + 任务级失败聚类总结 + 防骗绿 AI 自愈 Patch**：支持失败日志确定性聚类（自动识别登录失败引发的 401 级联失败）并缓存任务级 AI 总结；AI 自愈补丁内置 Pydantic 硬护栏（严禁把断言改成 `status_code eq 5xx` 掩盖后端 Bug），支持人工确认后一键应用。
-- **平台治理、定时巡检、效能大盘与安全底座**：
-  - **异步调度、启动自愈与定时巡检**：`BackgroundTasks` 内部独立 `SessionLocal()` 严守会话隔离；服务重启自动恢复僵尸任务；内置轻量 **APScheduler 定时巡检**（支持 5 段 Cron）与 **飞书/钉钉/通用 Webhook 告警推送**；提供带 `X-Webhook-Token` 常量时间鉴权的 CI 回归入口与标准 **JUnit XML 导出接口**。
-  - **质量效能大盘与研发协同**：6 大 B 端工作台（Vue 3 + Element Plus），内置接口覆盖率/通过率趋势/慢接口 P95 排行大盘、历史报告 Diff 对比（回归退化/已修复/耗时劣化）及报告页一键复制 POSIX 安全脱敏 `cURL`。
-  - **安全治理与数据库迁移**：内置纯标准库 PBKDF2 + HS256 **JWT 登录与三级 RBAC**（`admin`/`qa`/`viewer` 只读访客）、AI 接口滑动窗口限流、全出站 **SSRF 防护**（强拦 AWS/GCP/阿里云元数据地址）以及 **Alembic 数据库迁移**（支持 SQLite 批处理与 MySQL 8.0）。
-- **内置演示靶场与低配云端部署**：
-  - 内置 `/api/mock-target/` 开箱即演示；Docker Compose 默认编排 `backend (512m)` + `frontend/Nginx (128m)` 与 SQLite 挂载卷持久化（2核2G 云服务器常驻内存 <200MB），另附 `docker-compose.mysql.yml` 一键切换 MySQL 8.0。
+  - **白盒试跑与受控并发批量生成**：自动注入项目级 AI 规范、`available_env_vars`（仅键名）与 `project_path_vars`；支持试跑采样真实响应后再喂给 AI，以及并发度为 2 的批量生成队列。
+  - **单用例诊断 + 任务级失败聚类总结 + 防骗绿 AI 自愈 Patch**：支持失败日志确定性聚类（自动识别登录失败引发的 401 级联失败）并缓存任务级 AI 总结；AI 自愈补丁内置 Pydantic 硬护栏（严禁把断言改成 `status_code eq 5xx` 掩盖后端 Bug），支持人工确认后**一键应用补丁并立即重跑失败用例**。
+- **平台治理、完整排障闭环、定时巡检与安全底座**：
+  - **异步调度、启动自愈与定时巡检**：`BackgroundTasks` 内部独立 `SessionLocal()` 严守会话隔离；服务重启自动恢复僵尸任务；内置轻量 **APScheduler 定时巡检**（支持 5 段 Cron，最近状态一键直达报告）与 **飞书/钉钉/通用 Webhook 告警推送**；提供带 `X-Webhook-Token` 常量时间鉴权的 CI 回归入口与标准 **JUnit XML 导出接口**。
+  - **质量效能大盘与研发协同闭环**：6 大 B 端工作台（Vue 3 + Element Plus），内置接口覆盖率/通过率趋势/慢接口 P95 排行大盘（未覆盖接口一键下钻 AI 生成）、历史报告 Diff 对比、报告页**一键重跑全部 / 仅重跑失败 / 删除报告 / 跳回编辑原用例 / 复制多协议脱敏 `cURL`**，以及用例一键克隆、启停开关、JSON 格式化、环境复制与强类型变量配置。
+  - **安全治理与数据库迁移**：内置纯标准库 PBKDF2 + HS256 **JWT 登录、三级 RBAC 与前端只读态感知**（`admin`/`qa`/`viewer` 只读访客自动锁定写按钮并展示只读横幅）、**`ALLOW_PUBLIC_REGISTER` 公网注册开关**、AI 接口滑动窗口限流、全出站 **SSRF 防护**（强拦 AWS/GCP/阿里云元数据地址）以及 **Alembic 数据库迁移（已演进至 `0002_v3_usability`）**（支持 SQLite 批处理与 MySQL 8.0，并自带启动幂等补列兼容旧库）。
+- **一键初始化内置演示空间与低配云端部署**：
+  - 内置 `/api/mock-target/` 演示靶场，并支持在空项目页点击**「一键初始化靶场演示项目」**自动配好环境、3 个靶场接口、4 条链式用例与演示套件，10 秒即可开箱体验完整闭环；Docker Compose 默认编排 `backend (512m)` + `frontend/Nginx (128m)` 与 SQLite 挂载卷持久化（2核2G 云服务器常驻内存 <200MB），另附 `docker-compose.mysql.yml` 一键切换 MySQL 8.0。
 
 ---
 
@@ -33,18 +35,19 @@
 ```mermaid
 flowchart LR
     User["浏览器 / CI 流水线"] --> Nginx["Nginx 反向代理 (:80)<br/>静态托管 + /api/ 120s 超时代理"]
-    Nginx --> Vue["Vue 3 + Element Plus<br/>6 大工作台（大盘/项目/接口Diff/套件与血缘/报告/巡检）"]
-    Nginx --> MW["FastAPI 安全中间件 (:8000)<br/>JWT/RBAC + AI 滑动窗口限流 + SSRF 校验"]
-    MW --> API["FastAPI 路由层 (45 接口)<br/>CRUD / 多格式导入&Diff / 套件 / 血缘 / 大盘 / JUnit XML / Webhook"]
+    Nginx --> Vue["Vue 3 + Element Plus<br/>6 大工作台（大盘/项目脱敏/接口cURL&Diff/同步试跑&血缘/报告重跑/巡检）"]
+    Nginx --> MW["FastAPI 安全中间件 (:8000)<br/>JWT/RBAC + 注册开关 + AI 限流 + SSRF 校验"]
+    MW --> API["FastAPI 路由层 (68 接口)<br/>CRUD / 多格式&cURL导入 / 同步调试 / 报告重跑 / 套件 / 演示初始化 / JUnit / Webhook"]
 
     API --> BgTask["BackgroundTasks + APScheduler<br/>独立 SessionLocal() + 僵尸任务自愈 + 飞书/钉钉告警"]
-    BgTask --> Engine["纯 Python 执行引擎 (app/engine/)<br/>Context&动态函数 → 套件并发Executor → Extractor → 6维Assertion → Sanitizer → Lineage DAG"]
+    BgTask --> Engine["纯 Python 执行引擎 (app/engine/)<br/>Context&动态函数 → 多协议Executor → Extractor → 6维Assertion → Sanitizer → Lineage DAG / cURL解析"]
+    API --> Engine
     Engine --> Target["真实被测服务 / 内置靶场<br/>/api/mock-target/*"]
 
-    API --> AISvc["AI 服务层 (OpenAI 兼容 SDK)<br/>用例生成重试 + 失败聚类总结 + 防骗绿自愈Patch + 脱敏缓存"]
-    AISvc --> LLM["阿里云百炼 / DeepSeek / OpenAI"]
+    API --> AISvc["AI 服务层 (OpenAI 兼容 SDK)<br/>/models动态发现缓存 + 用例生成重试 + 失败聚类总结 + 防骗绿自愈Patch"]
+    AISvc --> LLM["阿里云百炼 / DeepSeek / OpenAI / Ollama"]
 
-    API --> DB[("SQLite / MySQL 8.0<br/>10 张核心表 · Alembic 迁移管理")]
+    API --> DB[("SQLite / MySQL 8.0<br/>10 张核心表 · Alembic 0002 迁移")]
     BgTask --> DB
 ```
 
@@ -80,7 +83,7 @@ pip install -r backend/requirements.txt
 cp .env.example .env
 uvicorn app.main:app --app-dir backend --reload
 
-# 2. 运行全部后端单元测试（74 条，无需外部数据库与外网）
+# 2. 运行全部后端单元测试（85 条，零警告，无需外部数据库与外网）
 PYTHONPATH=backend pytest backend/tests/ -v
 
 # 2B. 可选：使用 Alembic 执行数据库迁移
@@ -93,12 +96,14 @@ npm run dev
 # 访问 http://127.0.0.1:5173
 ```
 
-### 1 分钟内置靶场全链路体验
+### 10 秒内置靶场全链路体验
 
-1. **项目与环境**：新建项目，创建环境 `local`（`Base URL` 填 `http://127.0.0.1:8000`），添加全局变量 `username=tester01`、`password=123456`。
-2. **接口管理**：点击「导入文档」→「填入本平台内置靶场文档」一键导入 3 个靶场接口；勾选多个接口点「批量 AI 生成」（或单接口点「AI 生成用例」并可先「试跑一次」），审核勾选后批量入库。
-3. **用例编排**：按接口筛选或全量查看用例，确认登录提取 `token` 排在最前、下游订单接口携带 `Authorization: Bearer {{token}}`，点击「运行全部」。
-4. **测试报告**：自动轮询至完成，展开对比请求快照与断言明细，对 500 故障接口点击「AI 根因诊断」体验三段式 Markdown 归因与二次点击毫秒级缓存。
+- **极速体验（推荐）**：打开前端首页或「项目与环境」页，点击**「一键初始化靶场演示项目」**，系统自动创建带 AI 规范的演示项目、`local-mock` 环境、3 个靶场接口、4 条链式用例与演示套件；直接前往「用例编排」体验**编辑抽屉同步试跑（自动先跑前置登录）**、**血缘检查**与**运行全部**，在「测试报告」体验**仅重跑失败 / 一键跳回编辑 / 复制 cURL / AI 根因诊断与自愈**。
+- **自定义导入体验**：
+  1. **项目与环境**：新建项目并填写「AI 规范/描述」，创建环境（支持变量类型选择、敏感值掩码、默认请求头、超时与 SSL 开关）。
+  2. **接口管理**：点击「导入文档」（OpenAPI/Swagger/Postman，支持变更 Diff 预览）或「导入 cURL」一键录入接口；点击「AI 生成用例」自动从 `LLM_BASE_URL/models` 拉取模型并可先「试跑一次」，审核勾选后批量入库。
+  3. **用例编排**：支持启停开关、一键克隆、多协议 Body（JSON 对象/数组、Form、Multipart、Raw）及变量函数速查，点击「运行全部」或「测试套件并发运行」。
+  4. **测试报告**：自动轮询至完成，展开对比请求快照与断言明细，支持一键重跑、历史报告 Diff 对比与 AI 根因诊断缓存。
 
 ---
 
@@ -132,6 +137,6 @@ npm run dev
 ## 项目文档导航
 
 - [SPEC.md](./SPEC.md)：完整核心技术方案（目录规范、表结构、引擎与 AI 设计、API 契约）
-- [ROADMAP.md](./ROADMAP.md)：分步开发路线图与验收/面试复盘清单（V1.0 阶段 0~5 与 V2.0 阶段 6~8 已全部完成）
+- [ROADMAP.md](./ROADMAP.md)：分步开发路线图与验收/面试复盘清单（V1.0 阶段 0~5、V2.0 阶段 6~8 与 V3.0 阶段 9 已全部完成）
 - [deploy/DEPLOY_SSL.md](./deploy/DEPLOY_SSL.md)：云服务器 2核2G 生产部署、宿主机 Nginx 反代与 Let's Encrypt 免费 HTTPS/SSL 自动续期指南
 - [AGENTS.md](./AGENTS.md)：AI 导师带教协作规则与技术红线

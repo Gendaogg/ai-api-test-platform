@@ -165,3 +165,20 @@
 - [x] **8.1 轻量定时巡检（APScheduler）与飞书/钉钉告警推送**
 - [x] **8.2 质量效能大盘（覆盖率/通过率/耗时趋势）与历史报告 Diff**
 - [x] **8.3 JWT 登录鉴权、访客限流、SSRF 防护与 Alembic 数据库迁移**
+
+---
+
+## 阶段 9：V3.0 体验闭环、安全补漏、多协议与动态 AI 模型发现
+
+- [x] **9.1 用例同步调试、报告重跑闭环与编排效率升级**
+  - **目标文件**：`backend/app/engine/lineage.py`、`backend/app/services/runner_service.py`、`backend/app/api/cases.py`、`backend/app/api/tasks.py`、`frontend/src/views/CaseSuiteView.vue`、`frontend/src/views/ReportView.vue`、`frontend/src/views/ScheduleView.vue`
+  - **核心落地**：用例编辑抽屉支持单步/带血缘前置依赖同步即时试跑（不污染正式报告）；补齐用例克隆、启停开关、JSON 格式化、13 个动态函数与环境变量速查、套件有序步骤上移/下移；报告页补齐一键重跑全部/仅重跑失败、删除报告、展示环境名、跳回编辑原用例、AI 自愈「应用并重跑失败」及巡检直达报告。
+- [x] **9.2 安全细节补漏、访客只读态感知与一键初始化演示空间**
+  - **目标文件**：`backend/app/core/config.py`、`backend/app/engine/sanitizer.py`、`backend/app/api/auth.py`、`backend/app/api/envs.py`、`backend/app/api/projects.py`、`frontend/src/stores/projectState.js`、`frontend/src/App.vue`、`frontend/src/views/ProjectEnvView.vue`、`frontend/src/views/DashboardView.vue`
+  - **核心落地**：环境变量敏感值对 `viewer` 服务端强制脱敏、管理端默认掩码+明文切换，支持变量类型选择、复制环境与项目 AI 规范提示；新增 `ALLOW_PUBLIC_REGISTER` 公开注册开关；全站接入 `viewer` 只读横幅与写操作置灰；新增 `POST /api/projects/init-demo` 幂等一键初始化靶场演示项目。
+- [x] **9.3 多协议请求体、cURL 导入、Tag 分组与数据库平滑迁移 (`0002_v3_usability`)**
+  - **目标文件**：`backend/app/engine/executor.py`、`backend/app/engine/curl_parser.py`、`backend/app/services/swagger_parser.py`、`backend/app/api/endpoints.py`、`backend/app/core/database.py`、`backend/alembic/versions/0002_v3_usability_and_protocol.py`、`frontend/src/views/EndpointView.vue`
+  - **核心落地**：引擎全面支持 JSON 对象/数组、`form-urlencoded`、`multipart` 文件上传、`raw` 文本及环境级 `default_headers`/`timeout_seconds`/`verify_ssl`；新增纯 Python `curl_parser.py` 一键导入 cURL；持久化 OpenAPI `tags`/Postman 目录并在接口列表聚合用例数支持下钻；补齐 Alembic `0002` 迁移与旧库幂等补列。
+- [x] **9.4 基于 `LLM_BASE_URL/models` 的动态 AI 模型发现与缓存降级**
+  - **目标文件**：`backend/app/services/ai_service.py`、`backend/app/schemas/ai.py`、`backend/app/api/endpoints.py`、`backend/tests/test_ai_service.py`、`frontend/src/views/EndpointView.vue`、`frontend/src/views/ReportView.vue`
+  - **核心落地**：自动请求 OpenAI 兼容 `/models` 接口拉取当前接入点可用对话模型，内置 5 分钟内存 TTL 缓存、非对话模型过滤、SSRF 校验与 `.env` 优雅降级；前端模型选择器旁展示来源标签并支持 `?refresh=true` 一键手动刷新；全量后端单测增至 85 条（零警告）。
