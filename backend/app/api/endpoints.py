@@ -1,12 +1,13 @@
 import httpx
-from fastapi import APIRouter, Body, Depends, HTTPException, Response, status
-from sqlalchemy import select
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response, status
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import SSRFBlockedError, validate_outbound_url
 from app.engine.context import VAR_PATTERN
+from app.engine.curl_parser import parse_curl_command
 from app.models.endpoint import ApiEndpoint
 from app.models.environment import Environment
 from app.models.project import Project
@@ -19,6 +20,8 @@ from app.schemas.ai import (
     EndpointProbeResponse,
 )
 from app.schemas.endpoint import (
+    CurlImportRequest,
+    CurlImportResponse,
     EndpointCreate,
     EndpointRead,
     EndpointUpdate,
@@ -53,22 +56,45 @@ def _ensure_project_exists(project_id: int, db: Session) -> None:
         )
 
 
+def _serialize_endpoint(ep: ApiEndpoint, case_count: int = 0) -> EndpointRead:
+    return EndpointRead(
+        id=ep.id,
+        project_id=ep.project_id,
+        name=ep.name,
+        method=ep.method,
+        path=ep.path,
+        headers_schema=ep.headers_schema or {},
+        params_schema=ep.params_schema or {},
+        body_schema=ep.body_schema if ep.body_schema is not None else {},
+        tags=list(ep.tags or []),
+        description=ep.description,
+        case_count=case_count,
+    )
+
+
 @router.get(
     "/api/projects/{project_id}/endpoints",
     response_model=list[EndpointRead],
-    summary="获取项目下的接口列表",
+    summary="获取项目下的接口列表（含分组标签与关联用例数）",
 )
 def list_endpoints(
     project_id: int,
     db: Session = Depends(get_db),
-) -> list[ApiEndpoint]:
+) -> list[EndpointRead]:
     _ensure_project_exists(project_id, db)
     stmt = (
         select(ApiEndpoint)
         .where(ApiEndpoint.project_id == project_id)
         .order_by(ApiEndpoint.id.asc())
     )
-    return list(db.execute(stmt).scalars().all())
+    endpoints = list(db.execute(stmt).scalars().all())
+    counts_rows = db.execute(
+        select(TestCase.endpoint_id, func.count(TestCase.id))
+        .where(TestCase.project_id == project_id)
+        .group_by(TestCase.endpoint_id)
+    ).all()
+    counts_map = {int(ep_id): int(cnt) for ep_id, cnt in counts_rows}
+    return [_serialize_endpoint(ep, counts_map.get(ep.id, 0)) for ep in endpoints]
 
 
 @router.post(
@@ -81,13 +107,123 @@ def create_endpoint(
     project_id: int,
     payload: EndpointCreate,
     db: Session = Depends(get_db),
-) -> ApiEndpoint:
+) -> EndpointRead:
     _ensure_project_exists(project_id, db)
     endpoint = ApiEndpoint(project_id=project_id, **payload.model_dump())
     db.add(endpoint)
     db.commit()
     db.refresh(endpoint)
-    return endpoint
+    return _serialize_endpoint(endpoint, 0)
+
+
+@router.post(
+    "/api/projects/{project_id}/endpoints/import-curl",
+    response_model=CurlImportResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="粘贴 cURL 命令一键导入接口定义并可选生成可直接执行的测试用例",
+)
+def import_curl_endpoint(
+    project_id: int,
+    payload: CurlImportRequest,
+    db: Session = Depends(get_db),
+) -> CurlImportResponse:
+    _ensure_project_exists(project_id, db)
+    try:
+        parsed = parse_curl_command(payload.curl_command)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+    tags = []
+    for t in payload.tags or ["cURL"]:
+        cleaned = str(t or "").strip()
+        if cleaned and cleaned not in tags:
+            tags.append(cleaned)
+
+    ep_name = (payload.name or "").strip() or parsed.suggested_name
+    existing = db.execute(
+        select(ApiEndpoint).where(
+            ApiEndpoint.project_id == project_id,
+            ApiEndpoint.method == parsed.method,
+            ApiEndpoint.path == parsed.path,
+        )
+    ).scalars().first()
+
+    created_endpoint = False
+    if existing:
+        if payload.overwrite:
+            existing.name = ep_name
+            existing.headers_schema = parsed.headers
+            existing.params_schema = parsed.params
+            existing.body_schema = parsed.body if parsed.body is not None else {}
+            existing.tags = tags
+        endpoint = existing
+    else:
+        endpoint = ApiEndpoint(
+            project_id=project_id,
+            name=ep_name,
+            method=parsed.method,
+            path=parsed.path,
+            headers_schema=parsed.headers,
+            params_schema=parsed.params,
+            body_schema=parsed.body if parsed.body is not None else {},
+            tags=tags,
+            description=f"从 cURL 导入（源地址：{parsed.base_url or '相对路径'}，Body 类型：{parsed.body_type}）",
+        )
+        db.add(endpoint)
+        created_endpoint = True
+    db.flush()
+
+    created_case_id: int | None = None
+    if payload.create_case:
+        max_order = (
+            db.execute(
+                select(func.max(TestCase.order_index)).where(TestCase.project_id == project_id)
+            ).scalar()
+            or 0
+        )
+        case = TestCase(
+            project_id=project_id,
+            endpoint_id=endpoint.id,
+            name=f"{ep_name} (cURL)"[:150],
+            category="functional",
+            order_index=int(max_order) + 10,
+            enabled=True,
+            body_type=parsed.body_type,
+            request_headers=parsed.headers,
+            request_params=parsed.params,
+            request_body=parsed.body if parsed.body is not None else {},
+            extractors=[],
+            assertions=[{"type": "status_code", "operator": "eq", "expected": 200}],
+            is_ai_generated=False,
+        )
+        db.add(case)
+        db.flush()
+        created_case_id = case.id
+
+    db.commit()
+    db.refresh(endpoint)
+    case_count = (
+        db.execute(
+            select(func.count(TestCase.id)).where(TestCase.endpoint_id == endpoint.id)
+        ).scalar()
+        or 0
+    )
+
+    msg = (
+        f"已导入接口 [{endpoint.method}] {endpoint.path}"
+        + (f" 并生成用例 #{created_case_id}" if created_case_id else "")
+    )
+    return CurlImportResponse(
+        endpoint=_serialize_endpoint(endpoint, int(case_count)),
+        created_endpoint=created_endpoint,
+        created_case_id=created_case_id,
+        detected_base_url=parsed.base_url or None,
+        detected_body_type=parsed.body_type,
+        message=msg,
+    )
 
 
 def _load_and_parse_swagger_payload(
@@ -244,6 +380,7 @@ def import_swagger_endpoints(
                 existing.headers_schema = item.headers_schema
                 existing.params_schema = item.params_schema
                 existing.body_schema = item.body_schema
+                existing.tags = list(item.tags or [])
                 existing.description = item.description
                 updated_count += 1
                 affected.append(existing)
@@ -259,6 +396,7 @@ def import_swagger_endpoints(
             headers_schema=item.headers_schema,
             params_schema=item.params_schema,
             body_schema=item.body_schema,
+            tags=list(item.tags or []),
             description=item.description,
         )
         db.add(new_ep)
@@ -276,7 +414,7 @@ def import_swagger_endpoints(
         created_count=created_count,
         updated_count=updated_count,
         skipped_count=skipped_count,
-        endpoints=[EndpointRead.model_validate(ep) for ep in affected],
+        endpoints=[_serialize_endpoint(ep) for ep in affected],
     )
 
 
@@ -285,11 +423,15 @@ def import_swagger_endpoints(
     response_model=EndpointRead,
     summary="获取接口详情",
 )
-def get_endpoint(endpoint_id: int, db: Session = Depends(get_db)) -> ApiEndpoint:
+def get_endpoint(endpoint_id: int, db: Session = Depends(get_db)) -> EndpointRead:
     endpoint = db.get(ApiEndpoint, endpoint_id)
     if not endpoint:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Endpoint not found")
-    return endpoint
+    cnt = (
+        db.execute(select(func.count(TestCase.id)).where(TestCase.endpoint_id == endpoint.id)).scalar()
+        or 0
+    )
+    return _serialize_endpoint(endpoint, int(cnt))
 
 
 @router.put(
@@ -301,7 +443,7 @@ def update_endpoint(
     endpoint_id: int,
     payload: EndpointUpdate,
     db: Session = Depends(get_db),
-) -> ApiEndpoint:
+) -> EndpointRead:
     endpoint = db.get(ApiEndpoint, endpoint_id)
     if not endpoint:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Endpoint not found")
@@ -311,7 +453,11 @@ def update_endpoint(
 
     db.commit()
     db.refresh(endpoint)
-    return endpoint
+    cnt = (
+        db.execute(select(func.count(TestCase.id)).where(TestCase.endpoint_id == endpoint.id)).scalar()
+        or 0
+    )
+    return _serialize_endpoint(endpoint, int(cnt))
 
 
 @router.delete(
@@ -333,10 +479,15 @@ def delete_endpoint(endpoint_id: int, db: Session = Depends(get_db)) -> Response
     "/api/ai/config",
     response_model=AIConfigRead,
     tags=["AI"],
-    summary="查看当前生效的大模型接入点、默认模型与脱敏 Key 状态",
+    summary="查看当前生效的大模型接入点、动态拉取的可用模型清单与脱敏 Key 状态",
 )
-def read_ai_config() -> AIConfigRead:
-    return AIConfigRead(**get_safe_ai_config())
+def read_ai_config(
+    refresh: bool = Query(
+        default=False,
+        description="是否跳过 5 分钟内存缓存，强制从 LLM_BASE_URL/models 重新拉取模型列表",
+    ),
+) -> AIConfigRead:
+    return AIConfigRead(**get_safe_ai_config(refresh=refresh))
 
 
 @router.post(
@@ -389,6 +540,9 @@ def probe_endpoint_for_ai(
         override_headers=payload.headers,
         override_params=payload.params,
         override_body=payload.body,
+        timeout=float(env.timeout_seconds or 10.0),
+        verify_ssl=bool(env.verify_ssl),
+        default_headers=env.default_headers or {},
     )
     return EndpointProbeResponse(**sample)
 

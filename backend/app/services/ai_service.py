@@ -1,6 +1,8 @@
+import hashlib
 import json
 import logging
 import re
+import threading
 import time
 from typing import Any
 
@@ -11,6 +13,7 @@ from openai import OpenAI, OpenAIError
 from pydantic import ValidationError
 
 from app.core.config import settings
+from app.core.security import SSRFBlockedError, validate_outbound_url
 from app.engine.context import RuntimeContext
 from app.engine.executor import METHODS_WITHOUT_EMPTY_BODY, _build_url
 from app.engine.extractor import parse_cookies_from_headers
@@ -27,6 +30,36 @@ logger = logging.getLogger(__name__)
 PLACEHOLDER_API_KEYS = {"", "your_api_key_here", "changeme"}
 MAX_DIAGNOSIS_BODY_CHARS = 3000
 MAX_PROBE_BODY_CHARS = 1500
+MODELS_CACHE_TTL_SECONDS = 300.0
+
+# 过滤明显的非对话模型（向量、重排、语音、生图、审核等），保持下拉列表聚焦于 Chat 模型
+_NON_CHAT_MODEL_SUBSTRINGS = (
+    "embedding",
+    "rerank",
+    "bge-",
+    "tts",
+    "whisper",
+    "dall-e",
+    "gpt-image",
+    "wanx",
+    "flux",
+    "stable-diffusion",
+    "sdxl",
+    "kolors",
+    "moderation",
+    "transcribe",
+    "paraformer",
+    "cosyvoice",
+    "sambert",
+    "sensevoice",
+    "realtime",
+    "audio-preview",
+    "davinci-002",
+    "babbage-002",
+)
+
+_MODELS_CACHE_LOCK = threading.Lock()
+_MODELS_CACHE: dict[tuple[str, str], tuple[float, list[str]]] = {}
 
 FAILURE_DIAGNOSIS_SYSTEM_PROMPT = """你是一名资深的测试开发工程师（SDET）与后端故障排查专家。
 请根据提供的接口自动化测试失败现场（接口定义、实际请求快照、响应状态/响应体、断言失败明细、异常信息），输出一份简洁、专业、可直接落地的中文 Markdown 诊断报告。
@@ -105,8 +138,124 @@ def _strip_json_fences(raw_text: str) -> str:
     return match.group(1).strip() if match else cleaned
 
 
-def get_safe_ai_config() -> dict[str, Any]:
-    """返回脱敏后的当前大模型接入状态与可选模型清单（绝不暴露完整 Key）。"""
+def clear_remote_models_cache() -> None:
+    """清空远程模型列表内存缓存（供测试或切换接入点后手动重置）。"""
+    with _MODELS_CACHE_LOCK:
+        _MODELS_CACHE.clear()
+
+
+def _is_non_chat_model(model_id: str) -> bool:
+    lower = model_id.strip().lower()
+    return any(token in lower for token in _NON_CHAT_MODEL_SUBSTRINGS)
+
+
+def _extract_model_ids(payload: Any) -> list[str]:
+    """兼容 OpenAI 标准 {\"data\": [{\"id\": ...}]} 与 Ollama {\"models\": [{\"name\": ...}]} 格式。"""
+    raw_items: list[Any] = []
+    if isinstance(payload, dict):
+        if isinstance(payload.get("data"), list):
+            raw_items = payload["data"]
+        elif isinstance(payload.get("models"), list):
+            raw_items = payload["models"]
+    elif isinstance(payload, list):
+        raw_items = payload
+
+    seen: set[str] = set()
+    ids: list[str] = []
+    for item in raw_items:
+        model_id = ""
+        if isinstance(item, str):
+            model_id = item.strip()
+        elif isinstance(item, dict):
+            model_id = str(item.get("id") or item.get("name") or "").strip()
+        if model_id and model_id not in seen:
+            seen.add(model_id)
+            ids.append(model_id)
+    return ids
+
+
+def fetch_remote_models(
+    base_url: str,
+    api_key: str,
+    *,
+    force_refresh: bool = False,
+    timeout: float = 5.0,
+    client: httpx.Client | None = None,
+) -> tuple[list[str], str, str | None]:
+    """请求 OpenAI 兼容 GET {base_url}/models 动态拉取可用对话模型（带 5 分钟缓存与 SSRF 防护）。
+
+    返回: (models, source, error_message)，source 为 "remote" | "cache" | "env_fallback"。
+    """
+    normalized_base = (base_url or "").strip().rstrip("/")
+    if not normalized_base:
+        return [], "env_fallback", "LLM_BASE_URL 未配置"
+
+    models_url = (
+        normalized_base
+        if normalized_base.endswith("/models")
+        else f"{normalized_base}/models"
+    )
+    try:
+        safe_url = validate_outbound_url(
+            models_url,
+            block_cloud_metadata=settings.ssrf_block_cloud_metadata,
+            block_private_ips=settings.ssrf_block_private_ips,
+            allowed_hosts=settings.ssrf_allowed_hosts,
+        )
+    except SSRFBlockedError as exc:
+        logger.warning("Blocked unsafe LLM models URL: %s", exc)
+        return [], "env_fallback", f"SSRF 安全拦截：{exc}"
+
+    key_fp = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16]
+    cache_key = (normalized_base, key_fp)
+    now = time.monotonic()
+
+    if not force_refresh:
+        with _MODELS_CACHE_LOCK:
+            cached = _MODELS_CACHE.get(cache_key)
+            if cached and (now - cached[0]) < MODELS_CACHE_TTL_SECONDS:
+                return list(cached[1]), "cache", None
+
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Accept": "application/json",
+    }
+    try:
+        if client is not None:
+            resp = client.get(safe_url, headers=headers)
+        else:
+            with httpx.Client(timeout=timeout, follow_redirects=False) as own_client:
+                resp = own_client.get(safe_url, headers=headers)
+        if resp.status_code < 200 or resp.status_code >= 300:
+            err = f"上游 /models 返回 HTTP {resp.status_code}"
+            logger.warning("Failed to fetch remote LLM models from %s: %s", safe_url, err)
+            return [], "env_fallback", err
+        payload = resp.json()
+    except Exception as exc:
+        safe_err = sanitize_text_secrets(f"{type(exc).__name__}: {exc}") or type(exc).__name__
+        logger.warning("Failed to fetch remote LLM models from %s: %s", safe_url, safe_err)
+        return [], "env_fallback", f"自动拉取模型失败（已降级本地配置）：{safe_err}"
+
+    raw_ids = _extract_model_ids(payload)
+    if not raw_ids:
+        return [], "env_fallback", "上游 /models 未返回任何模型 ID"
+
+    # 过滤明显的非对话模型；若全被过滤则保留原清单，避免误杀私有命名模型
+    chat_ids = [mid for mid in raw_ids if not _is_non_chat_model(mid)]
+    final_ids = sorted(chat_ids if chat_ids else raw_ids)
+
+    with _MODELS_CACHE_LOCK:
+        _MODELS_CACHE[cache_key] = (now, list(final_ids))
+
+    return final_ids, "remote", None
+
+
+def get_safe_ai_config(
+    *,
+    refresh: bool = False,
+    http_client: httpx.Client | None = None,
+) -> dict[str, Any]:
+    """返回脱敏后的当前大模型接入状态与动态可选模型清单（绝不暴露完整 Key）。"""
     raw_key = (settings.llm_api_key or "").strip()
     configured = raw_key.lower() not in PLACEHOLDER_API_KEYS
     if not configured:
@@ -116,26 +265,50 @@ def get_safe_ai_config() -> dict[str, Any]:
     else:
         masked = f"{raw_key[:4]}****{raw_key[-4:]}"
 
-    models: list[str] = []
-    if settings.llm_model:
-        models.append(settings.llm_model.strip())
+    default_model = (settings.llm_model or "").strip()
+    env_models: list[str] = []
+    if default_model:
+        env_models.append(default_model)
     if settings.llm_available_models:
         for item in settings.llm_available_models.split(","):
             name = item.strip()
-            if name and name not in models:
-                models.append(name)
+            if name and name not in env_models:
+                env_models.append(name)
 
-    # 补充常用阿里云百炼 / DeepSeek 兼容模型作为快捷候选项（前端也支持自由输入任意 Model ID）
-    for fallback in ("qwen-plus", "qwen-max", "qwen-turbo", "deepseek-chat", "deepseek-v3"):
-        if fallback not in models:
-            models.append(fallback)
+    models_source = "env_fallback"
+    fetch_error: str | None = None
+    models: list[str] = []
+
+    if configured:
+        remote_models, models_source, fetch_error = fetch_remote_models(
+            base_url=settings.llm_base_url,
+            api_key=raw_key,
+            force_refresh=refresh,
+            client=http_client,
+        )
+        if remote_models:
+            # 将 .env 指定的默认模型置顶，其余按远程实际可用清单展示（避免混入其他厂商的过时模型）
+            if default_model:
+                models.append(default_model)
+            for mid in remote_models:
+                if mid not in models:
+                    models.append(mid)
+        else:
+            models = list(env_models)
+    else:
+        models = list(env_models)
+
+    if not models:
+        models = ["deepseek-chat", "qwen-plus"]
 
     return {
         "base_url": settings.llm_base_url,
-        "default_model": settings.llm_model,
+        "default_model": default_model,
         "available_models": models,
         "api_key_configured": configured,
         "api_key_masked": masked,
+        "models_source": models_source,
+        "models_fetch_error": fetch_error,
     }
 
 
@@ -162,6 +335,8 @@ def probe_endpoint_sample(
     override_params: dict[str, Any] | None = None,
     override_body: Any = None,
     timeout: float = 8.0,
+    verify_ssl: bool = True,
+    default_headers: dict[str, Any] | None = None,
     client: httpx.Client | None = None,
 ) -> dict[str, Any]:
     """向测试环境发送 1 次试探请求，采样真实响应状态码、Cookie 名称与响应体结构。
@@ -173,10 +348,11 @@ def probe_endpoint_sample(
     rendered_path = str(ctx.render(endpoint_info.get("path", "")))
     url = _build_url(base_url, rendered_path)
 
+    merged_headers: dict[str, Any] = dict(default_headers or {})
     if override_headers is not None:
-        merged_headers = dict(override_headers)
+        merged_headers.update(override_headers)
     else:
-        merged_headers = dict(endpoint_info.get("headers_schema") or {})
+        merged_headers.update(endpoint_info.get("headers_schema") or {})
         if extra_headers:
             merged_headers.update(extra_headers)
 
@@ -201,7 +377,7 @@ def probe_endpoint_sample(
                 json=send_json,
             )
         else:
-            with httpx.Client(timeout=timeout) as own_client:
+            with httpx.Client(timeout=timeout, verify=verify_ssl) as own_client:
                 response = own_client.request(
                     method=method,
                     url=url,

@@ -3,6 +3,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 CaseCategory = Literal["functional", "boundary", "security"]
+BodyType = Literal["json", "form", "multipart", "raw"]
 
 AssertionType = Literal[
     "status_code",
@@ -84,9 +85,11 @@ class TestCaseCreate(BaseModel):
     name: str = Field(..., min_length=1, max_length=150)
     category: CaseCategory = "functional"
     order_index: int = 0
+    enabled: bool = True
+    body_type: BodyType = "json"
     request_headers: dict[str, Any] = Field(default_factory=dict)
     request_params: dict[str, Any] = Field(default_factory=dict)
-    request_body: dict[str, Any] = Field(default_factory=dict)
+    request_body: Any = Field(default_factory=dict)
     extractors: list[ExtractorRule] = Field(default_factory=list)
     assertions: list[AssertionRule] = Field(default_factory=list)
     is_ai_generated: bool = False
@@ -109,9 +112,11 @@ class TestCaseUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=150)
     category: CaseCategory | None = None
     order_index: int | None = None
+    enabled: bool | None = None
+    body_type: BodyType | None = None
     request_headers: dict[str, Any] | None = None
     request_params: dict[str, Any] | None = None
-    request_body: dict[str, Any] | None = None
+    request_body: Any = None
     extractors: list[ExtractorRule] | None = None
     assertions: list[AssertionRule] | None = None
     is_ai_generated: bool | None = None
@@ -126,12 +131,55 @@ class TestCaseRead(BaseModel):
     name: str
     category: str
     order_index: int
+    enabled: bool = True
+    body_type: str = "json"
     request_headers: dict[str, Any]
     request_params: dict[str, Any]
-    request_body: dict[str, Any]
+    request_body: Any
     extractors: list[dict[str, Any]]
     assertions: list[dict[str, Any]]
     is_ai_generated: bool
+
+
+class CaseDebugRequest(BaseModel):
+    """用例编辑抽屉内的同步单步/带依赖试跑请求（支持未保存草稿）。"""
+
+    env_id: int = Field(..., description="试跑使用的环境 ID")
+    endpoint_id: int = Field(..., description="目标接口 ID")
+    case_id: int | None = Field(default=None, description="编辑既有草稿时的用例 ID（用于避免前置依赖重复包含自身）")
+    name: str = Field(default="临时调试用例", min_length=1, max_length=150)
+    body_type: BodyType = "json"
+    request_headers: dict[str, Any] = Field(default_factory=dict)
+    request_params: dict[str, Any] = Field(default_factory=dict)
+    request_body: Any = Field(default_factory=dict)
+    extractors: list[ExtractorRule] = Field(default_factory=list)
+    assertions: list[AssertionRule] = Field(default_factory=list)
+    include_dependencies: bool = Field(
+        default=False,
+        description="是否按变量血缘图谱自动先串跑上游依赖用例（如登录提取 Token）再执行本用例",
+    )
+
+
+class CaseDebugStepResult(BaseModel):
+    case_id: int
+    case_name: str
+    is_dependency: bool = False
+    status: str
+    request_snapshot: dict[str, Any]
+    response_status: int | None = None
+    response_time_ms: int = 0
+    response_body: str | None = None
+    extracted_vars: dict[str, Any] = Field(default_factory=dict)
+    assertion_results: list[dict[str, Any]] = Field(default_factory=list)
+    error_message: str | None = None
+
+
+class CaseDebugResponse(BaseModel):
+    status: str
+    total_duration_ms: int
+    dependency_count: int = 0
+    steps: list[CaseDebugStepResult] = Field(default_factory=list)
+    target_result: CaseDebugStepResult
 
 
 class LineageNodeRead(BaseModel):

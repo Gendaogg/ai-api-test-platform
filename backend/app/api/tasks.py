@@ -4,6 +4,7 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.models.endpoint import ApiEndpoint
+from app.models.environment import Environment
 from app.models.execution import ExecutionLog, ExecutionTask
 from app.models.project import Project
 from app.models.test_case import TestCase
@@ -22,6 +23,7 @@ from app.schemas.task import (
     ExecutionLogRead,
     ExecutionTaskDetail,
     ExecutionTaskSummary,
+    TaskRerunRequest,
     TaskRunRequest,
     TaskTriggerResponse,
 )
@@ -73,12 +75,12 @@ def trigger_task_run(
 @router.get(
     "/api/projects/{project_id}/tasks",
     response_model=list[ExecutionTaskSummary],
-    summary="查询项目历史测试报告列表",
+    summary="查询项目历史测试报告列表（含执行环境名）",
 )
 def list_project_tasks(
     project_id: int,
     db: Session = Depends(get_db),
-) -> list[ExecutionTask]:
+) -> list[ExecutionTaskSummary]:
     if not db.get(Project, project_id):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -90,7 +92,25 @@ def list_project_tasks(
         .where(ExecutionTask.project_id == project_id)
         .order_by(ExecutionTask.id.desc())
     )
-    return list(db.execute(stmt).scalars().all())
+    tasks = list(db.execute(stmt).scalars().all())
+    env_ids = {t.env_id for t in tasks}
+    env_map = (
+        {
+            e.id: e.name
+            for e in db.execute(select(Environment).where(Environment.id.in_(env_ids)))
+            .scalars()
+            .all()
+        }
+        if env_ids
+        else {}
+    )
+    return [
+        ExecutionTaskSummary(
+            **ExecutionTaskSummary.model_validate(t).model_dump(exclude={"env_name"}),
+            env_name=env_map.get(t.env_id),
+        )
+        for t in tasks
+    ]
 
 
 @router.get(
@@ -118,12 +138,118 @@ def get_task_detail(
         .scalars()
         .all()
     )
+    env = db.get(Environment, task.env_id)
 
     summary = ExecutionTaskSummary.model_validate(task)
+    summary.env_name = env.name if env else None
     return ExecutionTaskDetail(
         **summary.model_dump(),
         logs=[ExecutionLogRead.model_validate(log) for log in logs],
     )
+
+
+@router.post(
+    "/api/tasks/{task_id}/rerun",
+    response_model=TaskTriggerResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="从历史报告一键重跑（支持重跑全部原用例或仅重跑失败用例）",
+)
+def rerun_execution_task(
+    task_id: int,
+    background_tasks: BackgroundTasks,
+    payload: TaskRerunRequest | None = Body(default=None),
+    db: Session = Depends(get_db),
+) -> TaskTriggerResponse:
+    orig_task = db.get(ExecutionTask, task_id)
+    if not orig_task:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Execution task {task_id} not found",
+        )
+
+    req = payload or TaskRerunRequest()
+    logs = list(
+        db.execute(
+            select(ExecutionLog)
+            .where(ExecutionLog.task_id == task_id)
+            .order_by(ExecutionLog.id.asc())
+        )
+        .scalars()
+        .all()
+    )
+    if req.failed_only:
+        candidate_ids = list(
+            dict.fromkeys(lg.case_id for lg in logs if lg.status != "passed")
+        )
+        if not candidate_ids:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="该次报告没有失败或异常用例可重跑",
+            )
+    else:
+        candidate_ids = list(dict.fromkeys(lg.case_id for lg in logs))
+
+    # 过滤掉已被删除的旧用例 ID；若原报告尚无日志则回退为项目全量运行
+    target_case_ids: list[int] | None = None
+    if candidate_ids:
+        existing_ids = {
+            c.id
+            for c in db.execute(
+                select(TestCase).where(
+                    TestCase.project_id == orig_task.project_id,
+                    TestCase.id.in_(candidate_ids),
+                )
+            )
+            .scalars()
+            .all()
+        }
+        target_case_ids = [cid for cid in candidate_ids if cid in existing_ids]
+        if not target_case_ids:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="原报告关联的测试用例均已被删除，无法重跑",
+            )
+
+    target_env_id = req.env_id if req.env_id is not None else orig_task.env_id
+    new_task, ordered_case_ids = create_execution_task(
+        db=db,
+        project_id=orig_task.project_id,
+        env_id=target_env_id,
+        case_ids=target_case_ids,
+        trigger_source="rerun",
+    )
+    background_tasks.add_task(run_execution_task, new_task.id, ordered_case_ids)
+
+    mode_label = "仅重跑失败用例" if req.failed_only else "重跑原任务用例"
+    return TaskTriggerResponse(
+        task_id=new_task.id,
+        status=new_task.status,
+        total_count=new_task.total_count,
+        trigger_source=new_task.trigger_source,
+        message=f"已提交{mode_label}（共 {new_task.total_count} 条，基于 Task #{task_id}）",
+    )
+
+
+@router.delete(
+    "/api/tasks/{task_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="删除历史测试报告（运行中的任务不允许删除）",
+)
+def delete_execution_task(task_id: int, db: Session = Depends(get_db)) -> Response:
+    task = db.get(ExecutionTask, task_id)
+    if not task:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Execution task {task_id} not found",
+        )
+    if task.status == "running":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="任务正在执行中，请待执行完成后再删除",
+        )
+    db.delete(task)
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.get(

@@ -17,6 +17,7 @@ from app.engine.executor import (
     SuiteSpec,
     run_suites_concurrently,
 )
+from app.engine.lineage import CaseLineageInput, resolve_upstream_dependency_chain
 from app.models.endpoint import ApiEndpoint
 from app.models.environment import Environment
 from app.models.execution import ExecutionLog, ExecutionTask
@@ -66,6 +67,7 @@ def create_execution_task(
         stmt = stmt.where(TestCase.id.in_(unique_ids))
     else:
         unique_ids = None
+        stmt = stmt.where(TestCase.enabled.is_(True))
 
     # 严格按 order_index ASC, id ASC 排好链式执行顺序
     stmt = stmt.order_by(TestCase.order_index.asc(), TestCase.id.asc())
@@ -160,6 +162,7 @@ def run_execution_task(task_id: int, case_ids: list[int]) -> None:
                     headers=c.request_headers or {},
                     params=c.request_params or {},
                     body=c.request_body if c.request_body is not None else {},
+                    body_type=c.body_type or "json",
                     extractors=c.extractors or [],
                     assertions=c.assertions or [],
                 )
@@ -167,15 +170,20 @@ def run_execution_task(task_id: int, case_ids: list[int]) -> None:
 
         # 初始化共享上下文与执行器，使用单个 httpx.Client 串行执行整条用例链
         ctx = RuntimeContext(env.variables or {})
+        env_timeout = float(env.timeout_seconds or 10.0)
+        env_verify_ssl = bool(env.verify_ssl)
+        env_default_headers = env.default_headers or {}
         passed_count = 0
         failed_count = 0
 
-        with httpx.Client(timeout=10.0) as client:
+        with httpx.Client(timeout=env_timeout, verify=env_verify_ssl) as client:
             executor = CaseExecutor(
                 base_url=env.base_url,
                 context=ctx,
-                timeout=10.0,
+                timeout=env_timeout,
                 client=client,
+                verify_ssl=env_verify_ssl,
+                default_headers=env_default_headers,
             )
             for spec in specs:
                 res = executor.run_case(spec, client=client)
@@ -327,14 +335,21 @@ def create_suites_execution_task(
         )
 
     links = list(
-        db.execute(select(SuiteCase).where(SuiteCase.suite_id.in_(ordered_suite_ids)))
+        db.execute(
+            select(SuiteCase)
+            .join(TestCase, SuiteCase.case_id == TestCase.id)
+            .where(
+                SuiteCase.suite_id.in_(ordered_suite_ids),
+                TestCase.enabled.is_(True),
+            )
+        )
         .scalars()
         .all()
     )
     if not links:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Selected test suites contain no test cases",
+            detail="Selected test suites contain no enabled test cases",
         )
 
     task = ExecutionTask(
@@ -418,7 +433,7 @@ def run_suites_execution_task(
             case_specs: list[CaseSpec] = []
             for link in links_by_suite.get(sid, []):
                 tc = cases_by_id.get(link.case_id)
-                if not tc:
+                if not tc or not tc.enabled:
                     continue
                 ep = endpoints_by_id.get(tc.endpoint_id)
                 if not ep:
@@ -433,6 +448,7 @@ def run_suites_execution_task(
                         headers=tc.request_headers or {},
                         params=tc.request_params or {},
                         body=tc.request_body if tc.request_body is not None else {},
+                        body_type=tc.body_type or "json",
                         extractors=tc.extractors or [],
                         assertions=tc.assertions or [],
                     )
@@ -452,8 +468,10 @@ def run_suites_execution_task(
             base_url=env.base_url,
             suites=suite_specs,
             env_vars=env.variables or {},
-            timeout=10.0,
+            timeout=float(env.timeout_seconds or 10.0),
             max_concurrency=max_concurrency,
+            verify_ssl=bool(env.verify_ssl),
+            default_headers=env.default_headers or {},
         )
 
         passed_count = 0
@@ -500,3 +518,191 @@ def run_suites_execution_task(
             db.commit()
     finally:
         db.close()
+
+
+def execute_case_debug_sync(
+    *,
+    db: Session,
+    project_id: int,
+    env_id: int,
+    endpoint_id: int,
+    case_id: int | None,
+    name: str,
+    body_type: str,
+    request_headers: dict,
+    request_params: dict,
+    request_body: object,
+    extractors: list[dict],
+    assertions: list[dict],
+    include_dependencies: bool = False,
+    http_client: httpx.Client | None = None,
+) -> dict:
+    """同步即时试跑单条用例（支持草稿参数与自动前置血缘依赖链，不写入正式报告表）。"""
+    if not db.get(Project, project_id):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Project {project_id} not found",
+        )
+
+    env = db.get(Environment, env_id)
+    if not env or env.project_id != project_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Environment {env_id} not found in project {project_id}",
+        )
+    try:
+        validate_outbound_url(
+            env.base_url,
+            block_cloud_metadata=settings.ssrf_block_cloud_metadata,
+            block_private_ips=settings.ssrf_block_private_ips,
+            allowed_hosts=settings.ssrf_allowed_hosts,
+        )
+    except SSRFBlockedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"环境 Base URL 触发 SSRF 安全拦截：{exc}",
+        ) from exc
+
+    target_ep = db.get(ApiEndpoint, endpoint_id)
+    if not target_ep or target_ep.project_id != project_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Endpoint {endpoint_id} not found in project {project_id}",
+        )
+
+    dep_specs: list[CaseSpec] = []
+    if include_dependencies:
+        all_cases = list(
+            db.execute(
+                select(TestCase)
+                .where(TestCase.project_id == project_id, TestCase.enabled.is_(True))
+                .order_by(TestCase.order_index.asc(), TestCase.id.asc())
+            )
+            .scalars()
+            .all()
+        )
+        ep_ids = {c.endpoint_id for c in all_cases}
+        eps_by_id = (
+            {
+                ep.id: ep
+                for ep in db.execute(select(ApiEndpoint).where(ApiEndpoint.id.in_(ep_ids)))
+                .scalars()
+                .all()
+            }
+            if ep_ids
+            else {}
+        )
+        cases_by_id = {c.id: c for c in all_cases}
+
+        candidate_inputs = [
+            CaseLineageInput(
+                case_id=c.id,
+                case_name=c.name,
+                order_index=c.order_index,
+                path=eps_by_id[c.endpoint_id].path if c.endpoint_id in eps_by_id else "",
+                headers=c.request_headers or {},
+                params=c.request_params or {},
+                body=c.request_body if c.request_body is not None else {},
+                extractors=c.extractors or [],
+                assertions=c.assertions or [],
+            )
+            for c in all_cases
+            if case_id is None or c.id != case_id
+        ]
+        target_input = CaseLineageInput(
+            case_id=case_id if case_id is not None else -1,
+            case_name=name,
+            order_index=999999,
+            path=target_ep.path,
+            headers=request_headers or {},
+            params=request_params or {},
+            body=request_body if request_body is not None else {},
+            extractors=extractors or [],
+            assertions=assertions or [],
+        )
+        dep_ids = resolve_upstream_dependency_chain(
+            target_case=target_input,
+            candidate_cases=candidate_inputs,
+            env_var_names=set((env.variables or {}).keys()),
+        )
+        for dep_id in dep_ids:
+            dep_case = cases_by_id.get(dep_id)
+            if not dep_case:
+                continue
+            dep_ep = eps_by_id.get(dep_case.endpoint_id)
+            if not dep_ep:
+                continue
+            dep_specs.append(
+                CaseSpec(
+                    case_id=dep_case.id,
+                    case_name=dep_case.name,
+                    method=dep_ep.method,
+                    path=dep_ep.path,
+                    headers=dep_case.request_headers or {},
+                    params=dep_case.request_params or {},
+                    body=dep_case.request_body if dep_case.request_body is not None else {},
+                    body_type=dep_case.body_type or "json",
+                    extractors=dep_case.extractors or [],
+                    assertions=dep_case.assertions or [],
+                )
+            )
+
+    target_spec = CaseSpec(
+        case_id=case_id if case_id is not None else 0,
+        case_name=name,
+        method=target_ep.method,
+        path=target_ep.path,
+        headers=request_headers or {},
+        params=request_params or {},
+        body=request_body if request_body is not None else {},
+        body_type=body_type or "json",
+        extractors=extractors or [],
+        assertions=assertions or [],
+    )
+
+    ctx = RuntimeContext(env.variables or {})
+    env_timeout = float(env.timeout_seconds or 10.0)
+    env_verify_ssl = bool(env.verify_ssl)
+    env_default_headers = env.default_headers or {}
+
+    all_specs = [*dep_specs, target_spec]
+    started = time.perf_counter()
+    executor = CaseExecutor(
+        base_url=env.base_url,
+        context=ctx,
+        timeout=env_timeout,
+        client=http_client,
+        mask_secrets=True,
+        verify_ssl=env_verify_ssl,
+        default_headers=env_default_headers,
+    )
+    results = executor.run_suite(all_specs)
+    total_ms = int((time.perf_counter() - started) * 1000)
+
+    steps = []
+    dep_len = len(dep_specs)
+    for idx, res in enumerate(results):
+        steps.append(
+            {
+                "case_id": res.case_id,
+                "case_name": res.case_name,
+                "is_dependency": idx < dep_len,
+                "status": res.status,
+                "request_snapshot": res.request_snapshot,
+                "response_status": res.response_status,
+                "response_time_ms": res.response_time_ms,
+                "response_body": res.response_body,
+                "extracted_vars": res.extracted_vars,
+                "assertion_results": res.assertion_results,
+                "error_message": res.error_message,
+            }
+        )
+
+    target_step = steps[-1]
+    return {
+        "status": target_step["status"],
+        "total_duration_ms": total_ms,
+        "dependency_count": dep_len,
+        "steps": steps,
+        "target_result": target_step,
+    }

@@ -1,4 +1,4 @@
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -20,7 +20,7 @@ class AIGeneratedCase(BaseModel):
     order_index: int = Field(default=0, ge=0)
     request_headers: dict[str, Any] = Field(default_factory=dict)
     request_params: dict[str, Any] = Field(default_factory=dict)
-    request_body: dict[str, Any] = Field(default_factory=dict)
+    request_body: Any = Field(default_factory=dict)
     extractors: list[ExtractorRule] = Field(default_factory=list)
     assertions: list[AssertionRule] = Field(..., min_length=1)
 
@@ -60,8 +60,8 @@ class EndpointProbeRequest(BaseModel):
     params: dict[str, Any] | None = Field(
         default=None, description="可选覆盖试跑 Query 参数"
     )
-    body: dict[str, Any] | None = Field(
-        default=None, description="可选覆盖试跑 JSON Body"
+    body: Any = Field(
+        default=None, description="可选覆盖试跑请求体（支持 JSON 对象/数组）"
     )
 
 
@@ -148,6 +148,8 @@ class AIConfigRead(BaseModel):
     available_models: list[str]
     api_key_configured: bool
     api_key_masked: str
+    models_source: Literal["remote", "cache", "env_fallback"] = "env_fallback"
+    models_fetch_error: str | None = None
 
 
 class FailureClusterRead(BaseModel):
@@ -185,7 +187,7 @@ class AICaseHealPatch(BaseModel):
     reason: str = Field(..., min_length=1, max_length=1000, description="为何建议或不建议修改用例")
     patched_request_headers: dict[str, Any] | None = None
     patched_request_params: dict[str, Any] | None = None
-    patched_request_body: dict[str, Any] | None = None
+    patched_request_body: Any = None
     patched_extractors: list[ExtractorRule] | None = None
     patched_assertions: list[AssertionRule] | None = None
 

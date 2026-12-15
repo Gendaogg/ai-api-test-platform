@@ -20,3 +20,13 @@ class ProjectRead(BaseModel):
     name: str
     description: str | None
     created_at: datetime
+
+
+class DemoInitResponse(BaseModel):
+    project: ProjectRead
+    env_id: int
+    endpoint_count: int
+    case_count: int
+    suite_id: int
+    reused_existing: bool = False
+    message: str

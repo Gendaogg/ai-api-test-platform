@@ -9,6 +9,7 @@ UserRole = Literal["admin", "qa", "viewer"]
 class AuthStatusRead(BaseModel):
     auth_enabled: bool
     guest_demo_enabled: bool
+    allow_public_register: bool = True
     has_users: bool
     ai_rate_limit_per_minute: int
     guest_ai_rate_limit_per_minute: int

@@ -46,12 +46,24 @@ class ExecutionLogRead(BaseModel):
     ai_diagnosis: str | None
 
 
+class TaskRerunRequest(BaseModel):
+    failed_only: bool = Field(
+        default=False,
+        description="是否仅重跑该次任务中失败/异常的用例（False 为重跑该任务全部原用例）",
+    )
+    env_id: int | None = Field(
+        default=None,
+        description="可选覆盖重跑环境 ID；不传则沿用原任务执行环境",
+    )
+
+
 class ExecutionTaskSummary(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
     project_id: int
     env_id: int
+    env_name: str | None = None
     status: str
     trigger_source: str
     total_count: int

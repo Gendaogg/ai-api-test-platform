@@ -40,6 +40,7 @@ def get_auth_status(db: Session = Depends(get_db)) -> AuthStatusRead:
     return AuthStatusRead(
         auth_enabled=settings.auth_enabled,
         guest_demo_enabled=settings.auth_guest_demo_enabled,
+        allow_public_register=settings.allow_public_register,
         has_users=user_count > 0,
         ai_rate_limit_per_minute=settings.ai_rate_limit_per_minute,
         guest_ai_rate_limit_per_minute=settings.guest_ai_rate_limit_per_minute,
@@ -50,12 +51,23 @@ def get_auth_status(db: Session = Depends(get_db)) -> AuthStatusRead:
     "/register",
     response_model=TokenResponse,
     status_code=status.HTTP_201_CREATED,
-    summary="注册账号（首个注册用户自动成为 admin，其余默认为 qa）",
+    summary="注册账号（首个注册用户自动成为 admin，其余默认为 qa；关闭公开注册后仅 admin 可建号）",
 )
 def register_user(
     payload: UserRegisterRequest,
+    request: Request,
     db: Session = Depends(get_db),
 ) -> TokenResponse:
+    total_users = db.execute(select(func.count(User.id))).scalar() or 0
+    if total_users > 0 and not settings.allow_public_register:
+        claims = getattr(request.state, "user", None)
+        is_admin = isinstance(claims, dict) and str(claims.get("role", "")).lower() == "admin"
+        if not is_admin:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="当前服务端已关闭公开注册（ALLOW_PUBLIC_REGISTER=false），请联系管理员创建账号",
+            )
+
     username = payload.username.strip()
     existing = db.execute(select(User).where(User.username == username)).scalars().first()
     if existing:
@@ -64,7 +76,6 @@ def register_user(
             detail=f"用户名 '{username}' 已存在",
         )
 
-    total_users = db.execute(select(func.count(User.id))).scalar() or 0
     role = "admin" if total_users == 0 else "qa"
 
     user = User(

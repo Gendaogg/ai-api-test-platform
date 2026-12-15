@@ -11,7 +11,8 @@ class EndpointCreate(BaseModel):
     path: str = Field(..., min_length=1, max_length=255, description="接口路径，如 /api/v1/login")
     headers_schema: dict[str, Any] = Field(default_factory=dict)
     params_schema: dict[str, Any] = Field(default_factory=dict)
-    body_schema: dict[str, Any] = Field(default_factory=dict)
+    body_schema: Any = Field(default_factory=dict)
+    tags: list[str] = Field(default_factory=list, description="接口分组标签（OpenAPI tags / Postman 目录）")
     description: str | None = None
 
     @field_validator("method", mode="before")
@@ -21,6 +22,20 @@ class EndpointCreate(BaseModel):
             return value.strip().upper()
         return value
 
+    @field_validator("tags", mode="before")
+    @classmethod
+    def normalize_tags(cls, value: Any) -> list[str]:
+        if not value:
+            return []
+        if isinstance(value, list):
+            seen: list[str] = []
+            for item in value:
+                tag = str(item or "").strip()
+                if tag and tag not in seen:
+                    seen.append(tag)
+            return seen
+        return []
+
 
 class EndpointUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=150)
@@ -28,7 +43,8 @@ class EndpointUpdate(BaseModel):
     path: str | None = Field(default=None, min_length=1, max_length=255)
     headers_schema: dict[str, Any] | None = None
     params_schema: dict[str, Any] | None = None
-    body_schema: dict[str, Any] | None = None
+    body_schema: Any = None
+    tags: list[str] | None = None
     description: str | None = None
 
     @field_validator("method", mode="before")
@@ -49,8 +65,32 @@ class EndpointRead(BaseModel):
     path: str
     headers_schema: dict[str, Any]
     params_schema: dict[str, Any]
-    body_schema: dict[str, Any]
+    body_schema: Any
+    tags: list[str] = Field(default_factory=list)
     description: str | None
+    case_count: int = 0
+
+    @field_validator("tags", mode="before")
+    @classmethod
+    def coerce_tags(cls, value: Any) -> list[str]:
+        return list(value) if isinstance(value, list) else []
+
+
+class CurlImportRequest(BaseModel):
+    curl_command: str = Field(..., min_length=4, description="待导入的 cURL 命令文本")
+    name: str | None = Field(default=None, max_length=150, description="可选自定义接口名称")
+    tags: list[str] = Field(default_factory=list, description="可选附加标签分组")
+    create_case: bool = Field(default=True, description="是否同时生成一条可直接执行的正向用例")
+    overwrite: bool = Field(default=False, description="同 method + path 已存在时是否覆盖更新")
+
+
+class CurlImportResponse(BaseModel):
+    endpoint: EndpointRead
+    created_endpoint: bool
+    created_case_id: int | None = None
+    detected_base_url: str | None = None
+    detected_body_type: str = "json"
+    message: str
 
 
 class SwaggerImportRequest(BaseModel):

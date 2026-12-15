@@ -3,6 +3,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
+from app.engine.functions import BUILTIN_FUNCTIONS
 from app.engine.lineage import CaseLineageInput, analyze_case_lineage
 from app.models.endpoint import ApiEndpoint
 from app.models.environment import Environment
@@ -12,6 +13,8 @@ from app.models.test_case import TestCase
 from app.schemas.test_case import (
     ApplyTopologicalOrderRequest,
     ApplyTopologicalOrderResponse,
+    CaseDebugRequest,
+    CaseDebugResponse,
     LineageReportRead,
     TestCaseBatchCreate,
     TestCaseBatchDelete,
@@ -20,6 +23,7 @@ from app.schemas.test_case import (
     TestCaseRead,
     TestCaseUpdate,
 )
+from app.services.runner_service import execute_case_debug_sync
 
 router = APIRouter(tags=["Test Cases"])
 
@@ -136,7 +140,7 @@ def _build_lineage_context(
         cases = list(
             db.execute(
                 select(TestCase)
-                .where(TestCase.project_id == project_id)
+                .where(TestCase.project_id == project_id, TestCase.enabled.is_(True))
                 .order_by(TestCase.order_index.asc(), TestCase.id.asc())
             )
             .scalars()
@@ -358,6 +362,96 @@ def update_case(
     db.commit()
     db.refresh(case)
     return case
+
+
+@router.get(
+    "/api/engine/functions",
+    summary="获取执行引擎内置动态函数清单与示例语法（供前端用例编辑提示）",
+)
+def get_builtin_engine_functions() -> list[dict[str, str]]:
+    docs: dict[str, tuple[str, str]] = {
+        "timestamp": ("{{$timestamp}}", "当前 Unix 秒级时间戳 (int)"),
+        "timestamp_ms": ("{{$timestamp_ms}}", "当前 Unix 毫秒时间戳 (int)"),
+        "uuid": ("{{$uuid}}", "标准 UUID v4"),
+        "uuid_short": ("{{$uuid_short(12)}}", "短十六进制随机串（默认 12 位）"),
+        "random_int": ("{{$random_int(1, 9999)}}", "闭区间随机整数 (int)"),
+        "random_str": ("{{$random_str(8)}}", "随机小写字母数字串"),
+        "random_email": ("{{$random_email}}", "唯一测试邮箱，防注册 409 冲突"),
+        "random_phone": ("{{$random_phone}}", "随机 11 位测试手机号"),
+        "now": ("{{$now('%Y-%m-%d %H:%M:%S')}}", "格式化当前时间"),
+        "md5": ("{{$md5(password)}}", "MD5 十六进制摘要（支持传上下文变量名）"),
+        "sha256": ("{{$sha256(password)}}", "SHA-256 十六进制摘要"),
+        "base64": ("{{$base64('hello')}}", "UTF-8 Base64 编码"),
+        "hmac_sha256": ("{{$hmac_sha256(api_secret, payload)}}", "HMAC-SHA256 签名"),
+    }
+    return [
+        {
+            "name": name,
+            "syntax": docs.get(name, (f"{{{{${name}}}}}", ""))[0],
+            "description": docs.get(name, ("", ""))[1],
+        }
+        for name in sorted(BUILTIN_FUNCTIONS.keys())
+    ]
+
+
+@router.post(
+    "/api/projects/{project_id}/cases/debug",
+    response_model=CaseDebugResponse,
+    summary="用例编辑区单步/带依赖同步即时试跑（支持未保存草稿，不污染正式历史报告）",
+)
+def debug_case_endpoint(
+    project_id: int,
+    payload: CaseDebugRequest,
+    db: Session = Depends(get_db),
+) -> CaseDebugResponse:
+    result = execute_case_debug_sync(
+        db=db,
+        project_id=project_id,
+        env_id=payload.env_id,
+        endpoint_id=payload.endpoint_id,
+        case_id=payload.case_id,
+        name=payload.name,
+        body_type=payload.body_type,
+        request_headers=payload.request_headers,
+        request_params=payload.request_params,
+        request_body=payload.request_body,
+        extractors=[ext.model_dump() for ext in payload.extractors],
+        assertions=[rule.model_dump() for rule in payload.assertions],
+        include_dependencies=payload.include_dependencies,
+    )
+    return CaseDebugResponse(**result)
+
+
+@router.post(
+    "/api/cases/{case_id}/clone",
+    response_model=TestCaseRead,
+    status_code=status.HTTP_201_CREATED,
+    summary="一键克隆测试用例（复制请求参数、提取规则与断言规则）",
+)
+def clone_case(case_id: int, db: Session = Depends(get_db)) -> TestCase:
+    src = db.get(TestCase, case_id)
+    if not src:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="TestCase not found")
+
+    cloned = TestCase(
+        project_id=src.project_id,
+        endpoint_id=src.endpoint_id,
+        name=f"{src.name} (副本)"[:150],
+        category=src.category,
+        order_index=src.order_index + 5,
+        enabled=src.enabled,
+        body_type=src.body_type or "json",
+        request_headers=dict(src.request_headers or {}),
+        request_params=dict(src.request_params or {}),
+        request_body=src.request_body if src.request_body is not None else {},
+        extractors=list(src.extractors or []),
+        assertions=list(src.assertions or []),
+        is_ai_generated=False,
+    )
+    db.add(cloned)
+    db.commit()
+    db.refresh(cloned)
+    return cloned
 
 
 @router.delete(
