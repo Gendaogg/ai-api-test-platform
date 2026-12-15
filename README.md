@@ -132,6 +132,22 @@ npm run dev
 6. **`.env` 切换大模型不生效与 MySQL 8.0 JSON 列兼容**
    - **解决**：明确 `uvicorn --reload` 与 `docker compose restart` 均不重载 `.env`（需重启进程或 `docker compose up -d` 重建容器），新增脱敏 `GET /api/ai/config` 与前端动态切模型功能；MySQL 8.0 JSON 列统一采用 Python 侧可调用默认值 `default=dict`/`default=list`，并配置 `pool_pre_ping=True` 与 `pool_recycle=3600` 避免空闲断连。
 
+7. **Multipart 文件上传手写 `Content-Type: multipart/form-data` 导致服务端无法解析**
+   - **根因**：从抓包或接口文档导入的请求头中常带有 `Content-Type: multipart/form-data`（不含 `boundary`），传给 `httpx` 的 `files=` 参数时会覆盖客户端自动生成的带边界符请求头，导致服务端解析表单字段失败。
+   - **解决**：在执行引擎 `_prepare_request_body()` 中自动检测并剥离手写的 `multipart/form-data` 请求头，交由 `httpx` 自动生成完整 `multipart/form-data; boundary=...`；同时按字段值结构区分普通表单域 `(None, value)` 与文件对象 `(filename, bytes, content_type)`，并补充零网络单测。
+
+8. **SQLite 与 MySQL 8.0 在 Alembic 迁移及旧库增量补列中的方言冲突**
+   - **根因**：SQLite 允许 `JSON` 列带 `DEFAULT '{}'` 但对 `ALTER TABLE DROP COLUMN` 需批处理；而 MySQL 8.0 严格禁止 `JSON` 列声明 SQL 字面量 `DEFAULT`，直接执行会报 `JSON column can't have a default value`。
+   - **解决**：Alembic 迁移（`0002_v3_usability`）统一使用 `op.batch_alter_table()` 并按数据库方言（`dialect.name == "sqlite"`）分支处理——MySQL 侧先新增可空 `JSON` 列再执行 `UPDATE ... WHERE col IS NULL` 回填历史数据；同步升级 `ensure_schema_updates()` 幂等补列，并编写单测分别验证“0001 旧库平滑升级”和“全新库 `upgrade head -> downgrade -> upgrade head`”。
+
+9. **脱敏防线的两类边界坑：正则误伤元信息字段与访客接口明文泄露环境变量**
+   - **现象**：简单关键词正则容易把 `token_type`、`set_cookie_names`、`token_expires_at` 等非敏感元信息误打码；同时开启 `viewer` 只读访客模式后，`GET /api/projects/{pid}/envs` 仍原样返回环境变量，访客可通过页面或浏览器 DevTools 直接看到明文 `password`/`api_key`。
+   - **解决**：`sanitizer.py` 改用“非字母数字 + camelCase 分词 + 元信息尾词白名单（`_NON_SECRET_SUFFIX_WORDS`）”精确判定敏感键，并保留 `Bearer` 方案名与 `Set-Cookie` 安全属性；在环境路由层对 `viewer` 角色实施**服务端强制脱敏**，管理端列表默认掩码展示并支持按需明文切换。
+
+10. **动态拉取 `/models` 的跨厂商格式差异、非对话模型噪声与 `pytest` 收集警告治理**
+    - **现象**：自动请求 `LLM_BASE_URL/models` 时，OpenAI/百炼/SiliconFlow 会混入大量 `embedding`/`rerank`/`tts`/`whisper`/`dall-e` 等非对话模型，Ollama 返回 `{"models": [{"name": ...}]}` 而非标准 `data[].id`，部分私有中转站禁用 `/models`（404）或高延迟阻塞前端抽屉；此外在测试文件中直接 `from app.models.test_case import TestCase` 会触发 `PytestCollectionWarning`（因类名以 `Test` 开头且含 `__init__`）。
+    - **解决**：`fetch_remote_models()` 统一兼容多种响应结构，加入非对话模型关键词过滤（含全过滤兜底避免误杀私有模型）、键绑定 `(base_url, key_sha256_prefix)` 的 5 分钟线程安全 TTL 缓存、`5s` 短超时 + SSRF 校验以及失败无感降级回 `.env` 配置；测试文件规范导入方式并在验证时强制启用 `pytest -W error`，确保全量 85 条单测零警告通过。
+
 ---
 
 ## 项目文档导航
