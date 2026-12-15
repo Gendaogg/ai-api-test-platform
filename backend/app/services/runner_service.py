@@ -7,7 +7,9 @@ from fastapi import HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.core.database import SessionLocal
+from app.core.security import SSRFBlockedError, validate_outbound_url
 from app.engine.context import RuntimeContext
 from app.engine.executor import (
     CaseExecutor,
@@ -45,6 +47,18 @@ def create_execution_task(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Environment {env_id} not found in project {project_id}",
         )
+    try:
+        validate_outbound_url(
+            env.base_url,
+            block_cloud_metadata=settings.ssrf_block_cloud_metadata,
+            block_private_ips=settings.ssrf_block_private_ips,
+            allowed_hosts=settings.ssrf_allowed_hosts,
+        )
+    except SSRFBlockedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"环境 Base URL 触发 SSRF 安全拦截：{exc}",
+        ) from exc
 
     stmt = select(TestCase).where(TestCase.project_id == project_id)
     if case_ids:
@@ -280,6 +294,18 @@ def create_suites_execution_task(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Environment {env_id} not found in project {project_id}",
         )
+    try:
+        validate_outbound_url(
+            env.base_url,
+            block_cloud_metadata=settings.ssrf_block_cloud_metadata,
+            block_private_ips=settings.ssrf_block_private_ips,
+            allowed_hosts=settings.ssrf_allowed_hosts,
+        )
+    except SSRFBlockedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"环境 Base URL 触发 SSRF 安全拦截：{exc}",
+        ) from exc
 
     ordered_suite_ids = list(dict.fromkeys(suite_ids))
     suites = list(

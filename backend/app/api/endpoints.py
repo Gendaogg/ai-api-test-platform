@@ -3,7 +3,9 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Response, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.core.database import get_db
+from app.core.security import SSRFBlockedError, validate_outbound_url
 from app.engine.context import VAR_PATTERN
 from app.models.endpoint import ApiEndpoint
 from app.models.environment import Environment
@@ -103,7 +105,20 @@ def _load_and_parse_swagger_payload(
             ) from exc
     elif spec_data is None and payload.spec_url:
         try:
-            resp = httpx.get(payload.spec_url, timeout=10.0)
+            safe_url = validate_outbound_url(
+                payload.spec_url,
+                block_cloud_metadata=settings.ssrf_block_cloud_metadata,
+                block_private_ips=settings.ssrf_block_private_ips,
+                allowed_hosts=settings.ssrf_allowed_hosts,
+            )
+        except SSRFBlockedError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"SSRF 安全拦截：{exc}",
+            ) from exc
+
+        try:
+            resp = httpx.get(safe_url, timeout=10.0, follow_redirects=False)
             resp.raise_for_status()
             spec_data = load_spec_from_text(resp.text)
         except Exception as exc:
@@ -345,6 +360,18 @@ def probe_endpoint_for_ai(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Environment {payload.env_id} does not belong to project {endpoint.project_id}",
         )
+    try:
+        validate_outbound_url(
+            env.base_url,
+            block_cloud_metadata=settings.ssrf_block_cloud_metadata,
+            block_private_ips=settings.ssrf_block_private_ips,
+            allowed_hosts=settings.ssrf_allowed_hosts,
+        )
+    except SSRFBlockedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"SSRF 安全拦截：{exc}",
+        ) from exc
 
     endpoint_info = {
         "name": endpoint.name,

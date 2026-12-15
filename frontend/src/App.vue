@@ -19,6 +19,10 @@
         active-text-color="#ffffff"
         class="app-menu"
       >
+        <el-menu-item index="/dashboard">
+          <el-icon><Odometer /></el-icon>
+          <span>质量大盘</span>
+        </el-menu-item>
         <el-menu-item index="/projects">
           <el-icon><FolderOpened /></el-icon>
           <span>项目与环境</span>
@@ -35,6 +39,10 @@
           <el-icon><DataAnalysis /></el-icon>
           <span>测试报告</span>
         </el-menu-item>
+        <el-menu-item index="/schedules">
+          <el-icon><Timer /></el-icon>
+          <span>定时巡检</span>
+        </el-menu-item>
       </el-menu>
     </el-aside>
 
@@ -48,7 +56,7 @@
           <el-select
             :model-value="projectState.currentProjectId"
             placeholder="请先创建项目"
-            style="width: 220px"
+            style="width: 210px"
             size="default"
             :loading="projectState.loading"
             @change="handleProjectChange"
@@ -61,6 +69,35 @@
             />
           </el-select>
           <el-button :icon="Refresh" plain title="刷新项目列表" @click="refreshProjects" />
+
+          <!-- 8.3 轻量登录态/角色展示 -->
+          <el-tag
+            v-if="currentUser"
+            :type="currentUser.role === 'viewer' ? 'warning' : 'success'"
+            effect="plain"
+            size="small"
+            class="user-pill"
+          >
+            {{ currentUser.username }} ({{ currentUser.role }})
+          </el-tag>
+          <el-button
+            v-if="hasStoredToken"
+            size="small"
+            plain
+            @click="logout"
+          >
+            退出
+          </el-button>
+          <el-button
+            v-else
+            size="small"
+            :type="authStatus.auth_enabled ? 'primary' : 'default'"
+            plain
+            :icon="User"
+            @click="authDialogVisible = true"
+          >
+            {{ authStatus.auth_enabled ? '登录' : '账号' }}
+          </el-button>
         </div>
       </el-header>
 
@@ -68,11 +105,65 @@
         <router-view />
       </el-main>
     </el-container>
+
+    <!-- 8.3 JWT 登录 / 注册 / 访客演示弹窗 -->
+    <el-dialog
+      v-model="authDialogVisible"
+      title="平台账号登录（JWT 鉴权）"
+      width="420px"
+      :close-on-click-modal="!authStatus.auth_enabled"
+    >
+      <el-alert
+        v-if="!authStatus.auth_enabled"
+        type="info"
+        :closable="false"
+        show-icon
+        style="margin-bottom: 12px"
+        title="当前 AUTH_ENABLED=false（本地免登模式），仍可提前测试登录与角色权限"
+      />
+      <el-tabs v-model="authTab">
+        <el-tab-pane label="账号登录" name="login" />
+        <el-tab-pane label="注册新账号" name="register" />
+      </el-tabs>
+      <el-form label-width="72px" style="margin-top: 8px">
+        <el-form-item label="用户名" required>
+          <el-input v-model="authForm.username" placeholder="3~64 位字母数字下划线" />
+        </el-form-item>
+        <el-form-item label="密码" required>
+          <el-input
+            v-model="authForm.password"
+            type="password"
+            show-password
+            placeholder="至少 6 位"
+            @keyup.enter="submitAuth"
+          />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <div class="auth-footer">
+          <el-button
+            v-if="authStatus.guest_demo_enabled"
+            size="small"
+            plain
+            :loading="authSubmitting"
+            @click="loginAsGuest"
+          >
+            只读访客体验
+          </el-button>
+          <div>
+            <el-button @click="authDialogVisible = false">取消</el-button>
+            <el-button type="primary" :loading="authSubmitting" @click="submitAuth">
+              {{ authTab === 'login' ? '登录' : '注册并登录' }}
+            </el-button>
+          </div>
+        </div>
+      </template>
+    </el-dialog>
   </el-container>
 </template>
 
 <script setup>
-import { onMounted } from 'vue'
+import { onMounted, onUnmounted, reactive, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import {
   Connection,
@@ -80,11 +171,29 @@ import {
   DataAnalysis,
   FolderOpened,
   List,
+  Odometer,
   Refresh,
+  Timer,
+  User,
 } from '@element-plus/icons-vue'
+import { ElMessage } from 'element-plus'
+import { authApi } from './api'
+import { AUTH_TOKEN_KEY } from './api/request'
 import { loadProjects, projectState, setCurrentProjectId } from './stores/projectState'
 
 const route = useRoute()
+
+const authStatus = reactive({
+  auth_enabled: false,
+  guest_demo_enabled: true,
+  has_users: false,
+})
+const currentUser = ref(null)
+const hasStoredToken = ref(Boolean(localStorage.getItem(AUTH_TOKEN_KEY)))
+const authDialogVisible = ref(false)
+const authTab = ref('login')
+const authSubmitting = ref(false)
+const authForm = reactive({ username: '', password: '' })
 
 function handleProjectChange(projectId) {
   setCurrentProjectId(projectId)
@@ -98,8 +207,97 @@ async function refreshProjects() {
   }
 }
 
+async function initAuthAndProjects() {
+  try {
+    const st = await authApi.status()
+    Object.assign(authStatus, st)
+    if (!st.has_users) authTab.value = 'register'
+  } catch {
+    // 忽略探测异常
+  }
+
+  hasStoredToken.value = Boolean(localStorage.getItem(AUTH_TOKEN_KEY))
+  if (hasStoredToken.value || !authStatus.auth_enabled) {
+    try {
+      currentUser.value = await authApi.me()
+      await refreshProjects()
+      return
+    } catch {
+      localStorage.removeItem(AUTH_TOKEN_KEY)
+      hasStoredToken.value = false
+      currentUser.value = null
+    }
+  }
+
+  if (authStatus.auth_enabled) {
+    authDialogVisible.value = true
+  }
+}
+
+async function submitAuth() {
+  if (!authForm.username.trim() || !authForm.password) {
+    ElMessage.warning('请输入用户名和密码')
+    return
+  }
+  authSubmitting.value = true
+  try {
+    const res =
+      authTab.value === 'login'
+        ? await authApi.login({ username: authForm.username.trim(), password: authForm.password })
+        : await authApi.register({ username: authForm.username.trim(), password: authForm.password })
+    localStorage.setItem(AUTH_TOKEN_KEY, res.access_token)
+    hasStoredToken.value = true
+    currentUser.value = res.user
+    authDialogVisible.value = false
+    authForm.password = ''
+    ElMessage.success(`欢迎，${res.user.username} (${res.user.role})`)
+    await refreshProjects()
+  } finally {
+    authSubmitting.value = false
+  }
+}
+
+async function loginAsGuest() {
+  authSubmitting.value = true
+  try {
+    const res = await authApi.guest()
+    localStorage.setItem(AUTH_TOKEN_KEY, res.access_token)
+    hasStoredToken.value = true
+    currentUser.value = res.user
+    authDialogVisible.value = false
+    ElMessage.success('已进入只读访客演示模式')
+    await refreshProjects()
+  } finally {
+    authSubmitting.value = false
+  }
+}
+
+function logout() {
+  localStorage.removeItem(AUTH_TOKEN_KEY)
+  hasStoredToken.value = false
+  currentUser.value = null
+  ElMessage.info('已退出登录')
+  if (authStatus.auth_enabled) {
+    authDialogVisible.value = true
+  } else {
+    initAuthAndProjects()
+  }
+}
+
+function onAuthRequired() {
+  localStorage.removeItem(AUTH_TOKEN_KEY)
+  hasStoredToken.value = false
+  currentUser.value = null
+  authDialogVisible.value = true
+}
+
 onMounted(() => {
-  refreshProjects()
+  window.addEventListener('auth-required', onAuthRequired)
+  initAuthAndProjects()
+})
+
+onUnmounted(() => {
+  window.removeEventListener('auth-required', onAuthRequired)
 })
 </script>
 
@@ -202,6 +400,17 @@ onMounted(() => {
 .project-label {
   font-size: 13px;
   color: #6b7280;
+}
+
+.user-pill {
+  font-size: 12px;
+}
+
+.auth-footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  width: 100%;
 }
 
 .app-main {

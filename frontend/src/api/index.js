@@ -58,6 +58,10 @@ export const tasksApi = {
   run: (data) => request.post('/tasks/run', data),
   runSuites: (data) => request.post('/tasks/run-suites', data),
   detail: (taskId) => request.get(`/tasks/${taskId}`),
+  diff: (baseTaskId, targetTaskId) =>
+    request.get('/tasks/diff', {
+      params: { base_task_id: baseTaskId, target_task_id: targetTaskId },
+    }),
   exportJunitXml: (taskId) => request.get(`/tasks/${taskId}/junit.xml`, { responseType: 'text' }),
   aiSummary: (taskId, data = { force_refresh: false }) =>
     request.post(`/tasks/${taskId}/ai-summary`, data),
@@ -65,4 +69,26 @@ export const tasksApi = {
     request.post(`/logs/${logId}/ai-diagnose`, data),
   aiHealLog: (logId, data = {}) => request.post(`/logs/${logId}/ai-heal`, data),
   applyHealLog: (logId, data) => request.post(`/logs/${logId}/apply-heal`, data),
+}
+
+export const dashboardApi = {
+  get: (projectId, days = 14) =>
+    request.get(`/projects/${projectId}/dashboard`, { params: { days } }),
+}
+
+export const schedulesApi = {
+  list: (projectId) => request.get(`/projects/${projectId}/schedules`),
+  create: (projectId, data) => request.post(`/projects/${projectId}/schedules`, data),
+  update: (jobId, data) => request.put(`/schedules/${jobId}`, data),
+  remove: (jobId) => request.delete(`/schedules/${jobId}`),
+  trigger: (jobId) => request.post(`/schedules/${jobId}/trigger`),
+  testAlert: (jobId) => request.post(`/schedules/${jobId}/test-alert`),
+}
+
+export const authApi = {
+  status: () => request.get('/auth/status'),
+  register: (data) => request.post('/auth/register', data),
+  login: (data) => request.post('/auth/login', data),
+  guest: () => request.post('/auth/guest'),
+  me: () => request.get('/auth/me'),
 }

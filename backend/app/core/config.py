@@ -20,6 +20,20 @@ class Settings(BaseSettings):
     webhook_token: str = ""
     log_level: str = "INFO"
 
+    # 8.3 JWT 鉴权、限流与 SSRF 防护（均从 .env 读取，严禁硬编码密钥）
+    auth_enabled: bool = False
+    auth_guest_demo_enabled: bool = True
+    jwt_secret_key: str = ""
+    jwt_expire_minutes: int = 720
+    ai_rate_limit_per_minute: int = 30
+    guest_ai_rate_limit_per_minute: int = 5
+    ssrf_block_cloud_metadata: bool = True
+    ssrf_block_private_ips: bool = False
+    ssrf_allowed_hosts: str = "127.0.0.1,localhost"
+
+    # 8.1 轻量定时巡检开关
+    scheduler_enabled: bool = True
+
     model_config = SettingsConfigDict(
         env_file=PROJECT_ROOT / ".env",
         env_file_encoding="utf-8",

@@ -4,9 +4,17 @@ import ProjectEnvView from '../views/ProjectEnvView.vue'
 import EndpointView from '../views/EndpointView.vue'
 import CaseSuiteView from '../views/CaseSuiteView.vue'
 import ReportView from '../views/ReportView.vue'
+import DashboardView from '../views/DashboardView.vue'
+import ScheduleView from '../views/ScheduleView.vue'
 
 const routes = [
   { path: '/', redirect: '/projects' },
+  {
+    path: '/dashboard',
+    name: 'dashboard',
+    component: DashboardView,
+    meta: { title: '质量效能大盘' },
+  },
   {
     path: '/projects',
     name: 'projects',
@@ -30,6 +38,12 @@ const routes = [
     name: 'reports',
     component: ReportView,
     meta: { title: '测试报告' },
+  },
+  {
+    path: '/schedules',
+    name: 'schedules',
+    component: ScheduleView,
+    meta: { title: '定时巡检' },
   },
 ]
 

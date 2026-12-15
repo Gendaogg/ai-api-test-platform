@@ -6,29 +6,25 @@
 
 ## 核心特性
 
-- **纯 Python 可测执行引擎（`backend/app/engine/`）**：与 FastAPI / SQLAlchemy 彻底解耦，配备 **43 条 `pytest` 单元测试**（含 `httpx.MockTransport` 零网络链式单测）：
-  - **两层变量上下文与递归渲染**：支持 `runtime_vars > env_vars` 优先级、纯占位符保留原数据类型（`int`/`bool`/`list`/`dict`）、以及**断言规则动态期望值渲染**（如 `$.email eq {{email}}`）。
+- **纯 Python 可测执行引擎（`backend/app/engine/`）**：与 FastAPI / SQLAlchemy 彻底解耦，配备 **74 条 `pytest` 单元测试**（零警告，含 `httpx.MockTransport` 零网络链式/并发单测）：
+  - **两层变量上下文与 13 个内置动态函数**：支持 `runtime_vars > suite_vars > env_vars` 优先级、纯占位符保留原数据类型（`int`/`bool`/`list`/`dict`）、断言动态期望值渲染，以及零 `eval` 白名单动态函数（`{{$random_email}}`、`{{$uuid_short}}`、`{{$timestamp}}`、`{{$random_int}}`、`{{$hmac_sha256(secret, msg)}}` 等，彻底消除回归注册 409 冲突）。
   - **多源变量提取器**：支持 `body`（JSONPath）、`header`（大小写不敏感）、`cookie`（直接解析 `Set-Cookie`，解决局域网明文 HTTP 下带 `Secure` 标记的 Cookie 鉴权难题）与 `status_code`。
-  - **多维度严格断言器**：支持 `status_code` / `jsonpath` / `response_time` 与 `eq`/`neq`/`contains`/`exists`/`lt`/`gt` 6 类操作符，规避 Python `True == 1`、`null` 字段存在性及空串 `bool("") == False` 误判。
-  - **链式执行器**：复用单个 `httpx.Client` 串行执行，记录渲染后的完整请求快照与 10KB 响应体截断保护。
-- **全格式接口文档契约导入**：
+  - **多维度严格断言器（6 维度 × 12 操作符）**：支持 `status_code` / `jsonpath` / `header` / `cookie` / `json_schema` / `response_time` 与 `eq`/`neq`/`contains`/`exists`/`in`/`regex`/`lt`/`gt`/`length_eq`/`length_gt`/`length_lt`/`schema`，规避 Python `True == 1`、`True in [1, 2]` 与空串误判。
+  - **测试套件隔离并发与变量血缘 DAG 分析**：支持多测试套件受控线程池并发（套件内串行保依赖，套件间上下文与连接池彻底隔离）；内置纯 Python 静态血缘扫描（`lineage.py`）与 Kahn 稳定拓扑排序，执行前自动暴露断链/顺序倒置/循环依赖并一键重排。
+  - **双防线敏感信息脱敏（`sanitizer.py`）**：真实请求与运行时上下文保持明文，落库快照（`request_snapshot`/`response_body`/`extracted_vars`）与外发大模型/JUnit XML 前强制脱敏，同时保留 `Bearer` 方案名与 `Set-Cookie` 安全属性。
+- **全格式接口文档契约导入与变更 Diff 影响面分析**：
   - 自动识别 **OpenAPI 3.0/3.1（YAML / JSON）**、**Swagger 2.0（YAML / JSON）** 与 **Postman Collection v2.1（JSON）**，支持 **拖拽上传文件 / 粘贴文本 / 远程 URL** 三种入口。
-  - 完整提取 AI 友好契约：自动拼接 `servers`/`basePath` 前缀、自动将 `{id}`/`:id` 转为 `{{id}}`、识别全类型 `securitySchemes`（Bearer / Basic / Cookie / Header API Key 并尊重 `security: []` 免鉴权）、递归展开 `$ref`（带 `visited` 防环检测）提取完整 `responses` 状态码与 `required`/`minLength`/`maxLength`/`enum`/`format` 校验约束写入接口说明，并支持自动回填 `info.description` 为项目全局规范。
+  - 完整提取 AI 友好契约（`$ref` 防环展开、`servers`/`basePath`、`securitySchemes`、`responses` 与字段校验约束）；导入前支持只读 **OpenAPI 变更 Diff 预览**，精准标出新增、破坏性变更、废弃接口及其受影响的存量用例。
 - **数据驱动的可控 AI 测试能力（兼容阿里云百炼 / DeepSeek / OpenAI）**：
-  - **结构化强校验与自修复重试**：Prompt 枚举与防幻觉红线 + JSON Mode + Pydantic `AIGeneratedCaseList` 强校验（强制覆盖 `functional`/`boundary`/`security`）+ 错因回传重试（最多 2 次）+ 人工预览勾选入库（Human-in-the-loop）。
-  - **防幻觉上下文注入与白盒试跑**：自动注入项目全局规范、`available_env_vars`（仅传变量名不泄露密码）与 `project_path_vars`（自动对齐跨接口 `oid`/`uid` 命名）；提供独立试跑接口 `POST /api/endpoints/{id}/probe`，支持生成前先手动试跑一次确认真实状态码（如 201/204）与响应体再喂给 AI。
-  - **受控并发批量 AI 生成**：前端跨页多选接口（单次上限 10 个），采用并发度为 2 的受控任务队列调度，支持实时进度条、随时中止、单接口失败重试、自动将 `login` 排最前 / `logout` 排最后，分组审核勾选后一次性原子入库。
-  - **失败根因诊断与多模型动态切换**：生成固定三段式 Markdown 诊断报告，经 3000 字符二次截断保护 Token 并落库 `execution_logs.ai_diagnosis` 缓存；提供脱敏配置接口 `GET /api/ai/config` 支持前端查看生效接入点并动态切换模型 ID。
-- **异步执行与 CI/CD 集成**：
-  - `POST /api/tasks/run` 秒级返回 `202 Accepted`，`BackgroundTasks` 内部独立创建 `SessionLocal()` 严守数据库会话隔离；
-  - 提供带 `X-Webhook-Token` 常量时间鉴权的 `POST /api/webhook/trigger/{project_id}` 供 CI/CD 流水线触发全量回归。
-- **专业 B 端工作台（Vue 3 + Element Plus）**：
-  - 固定顶栏与侧栏极简布局，全列表支持搜索与分页；
-  - 用例编排页支持按关联接口/分类筛选、智能运行当前筛选范围、跨页勾选与原子批量删除（`POST /api/cases/batch-delete`）；
-  - 测试报告页采用主从左右分栏（左历史任务分页 + 右 KPI 汇总、状态筛选、日志分页与 Markdown 诊断抽屉）。
+  - **结构化强校验与自修复重试**：Prompt 枚举与防幻觉红线 + JSON Mode + Pydantic 强校验 + 错因回传重试（最多 2 次）+ Human-in-the-loop 人工勾选入库。
+  - **白盒试跑与受控并发批量生成**：自动注入项目规范、`available_env_vars`（仅键名）与 `project_path_vars`；支持试跑采样真实响应后再喂给 AI，以及并发度为 2 的批量生成队列。
+  - **单用例诊断 + 任务级失败聚类总结 + 防骗绿 AI 自愈 Patch**：支持失败日志确定性聚类（自动识别登录失败引发的 401 级联失败）并缓存任务级 AI 总结；AI 自愈补丁内置 Pydantic 硬护栏（严禁把断言改成 `status_code eq 5xx` 掩盖后端 Bug），支持人工确认后一键应用。
+- **平台治理、定时巡检、效能大盘与安全底座**：
+  - **异步调度、启动自愈与定时巡检**：`BackgroundTasks` 内部独立 `SessionLocal()` 严守会话隔离；服务重启自动恢复僵尸任务；内置轻量 **APScheduler 定时巡检**（支持 5 段 Cron）与 **飞书/钉钉/通用 Webhook 告警推送**；提供带 `X-Webhook-Token` 常量时间鉴权的 CI 回归入口与标准 **JUnit XML 导出接口**。
+  - **质量效能大盘与研发协同**：6 大 B 端工作台（Vue 3 + Element Plus），内置接口覆盖率/通过率趋势/慢接口 P95 排行大盘、历史报告 Diff 对比（回归退化/已修复/耗时劣化）及报告页一键复制 POSIX 安全脱敏 `cURL`。
+  - **安全治理与数据库迁移**：内置纯标准库 PBKDF2 + HS256 **JWT 登录与三级 RBAC**（`admin`/`qa`/`viewer` 只读访客）、AI 接口滑动窗口限流、全出站 **SSRF 防护**（强拦 AWS/GCP/阿里云元数据地址）以及 **Alembic 数据库迁移**（支持 SQLite 批处理与 MySQL 8.0）。
 - **内置演示靶场与低配云端部署**：
-  - 内置 `/api/mock-target/`（登录返 Token、Bearer 鉴权与越权 403 订单查询、500 故障商品）开箱即演示；
-  - Docker Compose 默认编排 `backend (512m)` + `frontend/Nginx (128m)` 与 SQLite 挂载卷持久化（2核2G 阿里云 ECS 实测常驻内存 <200MB），另附 `docker-compose.mysql.yml` 一键切换轻量 MySQL 8.0。
+  - 内置 `/api/mock-target/` 开箱即演示；Docker Compose 默认编排 `backend (512m)` + `frontend/Nginx (128m)` 与 SQLite 挂载卷持久化（2核2G 云服务器常驻内存 <200MB），另附 `docker-compose.mysql.yml` 一键切换 MySQL 8.0。
 
 ---
 
@@ -37,17 +33,18 @@
 ```mermaid
 flowchart LR
     User["浏览器 / CI 流水线"] --> Nginx["Nginx 反向代理 (:80)<br/>静态托管 + /api/ 120s 超时代理"]
-    Nginx --> Vue["Vue 3 + Element Plus<br/>4 大工作台 + 批量 AI 并发队列"]
-    Nginx --> API["FastAPI 路由层 (:8000)<br/>CRUD / 多格式导入 / Probe / Tasks / Webhook"]
+    Nginx --> Vue["Vue 3 + Element Plus<br/>6 大工作台（大盘/项目/接口Diff/套件与血缘/报告/巡检）"]
+    Nginx --> MW["FastAPI 安全中间件 (:8000)<br/>JWT/RBAC + AI 滑动窗口限流 + SSRF 校验"]
+    MW --> API["FastAPI 路由层 (45 接口)<br/>CRUD / 多格式导入&Diff / 套件 / 血缘 / 大盘 / JUnit XML / Webhook"]
 
-    API --> BgTask["BackgroundTasks 后台调度<br/>独立 SessionLocal() 会话隔离"]
-    BgTask --> Engine["纯 Python 执行引擎 (app/engine/)<br/>Context → Executor(httpx) → Extractor(JSONPath/Cookie) → Assertion"]
+    API --> BgTask["BackgroundTasks + APScheduler<br/>独立 SessionLocal() + 僵尸任务自愈 + 飞书/钉钉告警"]
+    BgTask --> Engine["纯 Python 执行引擎 (app/engine/)<br/>Context&动态函数 → 套件并发Executor → Extractor → 6维Assertion → Sanitizer → Lineage DAG"]
     Engine --> Target["真实被测服务 / 内置靶场<br/>/api/mock-target/*"]
 
-    API --> AISvc["AI 服务层 (OpenAI 兼容 SDK)<br/>JSON Mode + Pydantic 重试 + 白盒试跑 + 诊断缓存"]
+    API --> AISvc["AI 服务层 (OpenAI 兼容 SDK)<br/>用例生成重试 + 失败聚类总结 + 防骗绿自愈Patch + 脱敏缓存"]
     AISvc --> LLM["阿里云百炼 / DeepSeek / OpenAI"]
 
-    API --> DB[("SQLite 数据卷 / MySQL 8.0<br/>6 张核心业务表")]
+    API --> DB[("SQLite / MySQL 8.0<br/>10 张核心表 · Alembic 迁移管理")]
     BgTask --> DB
 ```
 
@@ -83,8 +80,11 @@ pip install -r backend/requirements.txt
 cp .env.example .env
 uvicorn app.main:app --app-dir backend --reload
 
-# 2. 运行全部后端单元测试（43 条，无需数据库与外网）
+# 2. 运行全部后端单元测试（74 条，无需外部数据库与外网）
 PYTHONPATH=backend pytest backend/tests/ -v
+
+# 2B. 可选：使用 Alembic 执行数据库迁移
+cd backend && alembic upgrade head && cd ..
 
 # 3. 前端启动（新开终端）
 cd frontend
@@ -132,5 +132,5 @@ npm run dev
 ## 项目文档导航
 
 - [SPEC.md](./SPEC.md)：完整核心技术方案（目录规范、6 张表结构、引擎与 AI 设计、API 契约）
-- [ROADMAP.md](./ROADMAP.md)：分步开发路线图与验收/面试复盘清单（0.1 ~ 5.2 已全部完成）
+- [ROADMAP.md](./ROADMAP.md)：分步开发路线图与验收/面试复盘清单（V1.0 阶段 0~5 与 V2.0 阶段 6~8 已全部完成）
 - [AGENTS.md](./AGENTS.md)：AI 导师带教协作规则与技术红线

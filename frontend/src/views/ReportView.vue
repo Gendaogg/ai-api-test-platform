@@ -11,9 +11,19 @@
               <span class="card-title">执行历史</span>
               <span class="count-pill">{{ tasks.length }}</span>
             </div>
-            <el-button size="small" :icon="Refresh" :loading="listLoading" @click="fetchTaskList(false)">
-              刷新
-            </el-button>
+            <div class="detail-header-actions">
+              <el-button
+                size="small"
+                plain
+                :disabled="tasks.length < 2"
+                @click="openDiffDrawer"
+              >
+                报告对比
+              </el-button>
+              <el-button size="small" :icon="Refresh" :loading="listLoading" @click="fetchTaskList(false)">
+                刷新
+              </el-button>
+            </div>
           </div>
         </template>
 
@@ -475,6 +485,109 @@
       </div>
     </template>
   </el-drawer>
+
+  <!-- 8.2 历史测试报告 Diff 对比抽屉 -->
+  <el-drawer v-model="diffDrawerVisible" title="历史测试报告 Diff 对比" size="60%" destroy-on-close>
+    <div class="diag-container">
+      <div class="diag-toolbar">
+        <div class="diag-actions" style="flex-wrap: wrap">
+          <span class="muted">基线（旧）</span>
+          <el-select v-model="diffBaseTaskId" size="small" style="width: 170px">
+            <el-option
+              v-for="t in tasks"
+              :key="`b-${t.id}`"
+              :label="`Task #${t.id} (${calcPassRate(t)}%)`"
+              :value="t.id"
+            />
+          </el-select>
+          <span class="muted">对比（新）</span>
+          <el-select v-model="diffTargetTaskId" size="small" style="width: 170px">
+            <el-option
+              v-for="t in tasks"
+              :key="`t-${t.id}`"
+              :label="`Task #${t.id} (${calcPassRate(t)}%)`"
+              :value="t.id"
+            />
+          </el-select>
+          <el-button
+            type="primary"
+            size="small"
+            :loading="diffLoading"
+            :disabled="!diffBaseTaskId || !diffTargetTaskId || diffBaseTaskId === diffTargetTaskId"
+            @click="runTaskDiff"
+          >
+            开始对比
+          </el-button>
+        </div>
+      </div>
+
+      <div v-loading="diffLoading" class="diag-container">
+        <template v-if="diffResult">
+          <div class="metric-grid">
+            <div class="metric-box">
+              <div class="metric-label">通过率变化</div>
+              <div class="metric-value">
+                {{ diffResult.summary.pass_rate_delta >= 0 ? '+' : '' }}{{ diffResult.summary.pass_rate_delta }}%
+              </div>
+            </div>
+            <div class="metric-box danger">
+              <div class="metric-label">新增失败（退化）</div>
+              <div class="metric-value">{{ diffResult.summary.new_failure_count }}</div>
+            </div>
+            <div class="metric-box success">
+              <div class="metric-label">本次已修复</div>
+              <div class="metric-value">{{ diffResult.summary.fixed_count }}</div>
+            </div>
+            <div class="metric-box">
+              <div class="metric-label">耗时劣化</div>
+              <div class="metric-value">{{ diffResult.summary.latency_regression_count }}</div>
+            </div>
+          </div>
+
+          <div v-if="diffResult.new_failures.length" class="section-block">
+            <div class="section-label">新增回归失败（重点排查）</div>
+            <el-table :data="diffResult.new_failures" size="small" border>
+              <el-table-column prop="case_name" label="用例名称" min-width="180" />
+              <el-table-column prop="base_status" label="基线状态" width="95" align="center" />
+              <el-table-column prop="target_status" label="新状态" width="95" align="center">
+                <template #default="{ row }">
+                  <el-tag type="danger" size="small">{{ row.target_status }}</el-tag>
+                </template>
+              </el-table-column>
+              <el-table-column prop="target_response_status" label="HTTP" width="76" align="center" />
+            </el-table>
+          </div>
+
+          <div v-if="diffResult.fixed_cases.length" class="section-block">
+            <div class="section-label">本次已修复用例</div>
+            <el-table :data="diffResult.fixed_cases" size="small" border>
+              <el-table-column prop="case_name" label="用例名称" min-width="180" />
+              <el-table-column prop="base_status" label="原状态" width="95" align="center" />
+              <el-table-column prop="target_status" label="新状态" width="95" align="center">
+                <template #default="{ row }">
+                  <el-tag type="success" size="small">{{ row.target_status }}</el-tag>
+                </template>
+              </el-table-column>
+            </el-table>
+          </div>
+
+          <div v-if="diffResult.latency_regressions.length" class="section-block">
+            <div class="section-label">响应耗时劣化（增幅 ≥ 50% 且 ≥ +100ms）</div>
+            <el-table :data="diffResult.latency_regressions" size="small" border>
+              <el-table-column prop="case_name" label="用例名称" min-width="180" />
+              <el-table-column prop="base_time_ms" label="基线(ms)" width="90" align="right" />
+              <el-table-column prop="target_time_ms" label="本次(ms)" width="90" align="right" />
+              <el-table-column label="增量" width="90" align="right">
+                <template #default="{ row }">
+                  <strong style="color: #dc2626">+{{ row.time_delta_ms }} ms</strong>
+                </template>
+              </el-table-column>
+            </el-table>
+          </div>
+        </template>
+      </div>
+    </div>
+  </el-drawer>
 </template>
 
 <script setup>
@@ -521,6 +634,13 @@ const healTargetLog = ref(null)
 const healLoading = ref(false)
 const healResult = ref(null)
 const applyingHeal = ref(false)
+
+// 8.2 历史报告 Diff 状态
+const diffDrawerVisible = ref(false)
+const diffBaseTaskId = ref(null)
+const diffTargetTaskId = ref(null)
+const diffLoading = ref(false)
+const diffResult = ref(null)
 
 const pagedTasks = computed(() => {
   const start = (taskPage.value - 1) * taskPageSize.value
@@ -906,6 +1026,25 @@ async function applyHealPatch() {
     healDrawerVisible.value = false
   } finally {
     applyingHeal.value = false
+  }
+}
+
+async function openDiffDrawer() {
+  if (tasks.value.length < 2) return
+  diffTargetTaskId.value = tasks.value[0].id
+  diffBaseTaskId.value = tasks.value[1].id
+  diffResult.value = null
+  diffDrawerVisible.value = true
+  await runTaskDiff()
+}
+
+async function runTaskDiff() {
+  if (!diffBaseTaskId.value || !diffTargetTaskId.value) return
+  diffLoading.value = true
+  try {
+    diffResult.value = await tasksApi.diff(diffBaseTaskId.value, diffTargetTaskId.value)
+  } finally {
+    diffLoading.value = false
   }
 }
 
