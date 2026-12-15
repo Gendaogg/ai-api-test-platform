@@ -24,13 +24,15 @@ class TestCase(Base):
         String(30), default="functional", nullable=False
     )
     order_index: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    body_type: Mapped[str] = mapped_column(String(20), default="json", nullable=False)
     request_headers: Mapped[dict[str, Any]] = mapped_column(
         JSON, default=dict, nullable=False
     )
     request_params: Mapped[dict[str, Any]] = mapped_column(
         JSON, default=dict, nullable=False
     )
-    request_body: Mapped[dict[str, Any]] = mapped_column(
+    request_body: Mapped[Any] = mapped_column(
         JSON, default=dict, nullable=False
     )
     extractors: Mapped[list[dict[str, Any]]] = mapped_column(

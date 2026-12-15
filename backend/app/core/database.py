@@ -51,9 +51,69 @@ def get_db() -> Generator[Session, None, None]:
 def ensure_schema_updates(bind_engine: Engine = engine) -> None:
     """幂等补齐增量列（兼容既有 SQLite / MySQL 库在引入 Alembic 前平滑升级）。"""
     inspector = inspect(bind_engine)
-    if "execution_tasks" in inspector.get_table_names():
-        cols = {col["name"] for col in inspector.get_columns("execution_tasks")}
-        if "ai_summary" not in cols:
-            with bind_engine.begin() as conn:
-                conn.execute(text("ALTER TABLE execution_tasks ADD COLUMN ai_summary TEXT"))
-            logger.info("Added missing column execution_tasks.ai_summary")
+    table_names = set(inspector.get_table_names())
+    is_sqlite = bind_engine.dialect.name == "sqlite"
+
+    def _add_column_if_missing(
+        table: str,
+        column: str,
+        sqlite_ddl: str,
+        generic_ddl: str,
+        backfill_sql: str | None = None,
+    ) -> None:
+        if table not in table_names:
+            return
+        cols = {col["name"] for col in inspector.get_columns(table)}
+        if column in cols:
+            return
+        ddl = sqlite_ddl if is_sqlite else generic_ddl
+        with bind_engine.begin() as conn:
+            conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {ddl}"))
+            if backfill_sql:
+                conn.execute(text(backfill_sql))
+        logger.info("Added missing column %s.%s", table, column)
+
+    _add_column_if_missing(
+        "execution_tasks",
+        "ai_summary",
+        "ai_summary TEXT",
+        "ai_summary TEXT",
+    )
+    _add_column_if_missing(
+        "environments",
+        "default_headers",
+        "default_headers JSON NOT NULL DEFAULT '{}'",
+        "default_headers JSON NULL",
+        "UPDATE environments SET default_headers = '{}' WHERE default_headers IS NULL",
+    )
+    _add_column_if_missing(
+        "environments",
+        "timeout_seconds",
+        "timeout_seconds FLOAT NOT NULL DEFAULT 10.0",
+        "timeout_seconds FLOAT NOT NULL DEFAULT 10.0",
+    )
+    _add_column_if_missing(
+        "environments",
+        "verify_ssl",
+        "verify_ssl BOOLEAN NOT NULL DEFAULT 1",
+        "verify_ssl BOOLEAN NOT NULL DEFAULT 1",
+    )
+    _add_column_if_missing(
+        "api_endpoints",
+        "tags",
+        "tags JSON NOT NULL DEFAULT '[]'",
+        "tags JSON NULL",
+        "UPDATE api_endpoints SET tags = '[]' WHERE tags IS NULL",
+    )
+    _add_column_if_missing(
+        "test_cases",
+        "enabled",
+        "enabled BOOLEAN NOT NULL DEFAULT 1",
+        "enabled BOOLEAN NOT NULL DEFAULT 1",
+    )
+    _add_column_if_missing(
+        "test_cases",
+        "body_type",
+        "body_type VARCHAR(20) NOT NULL DEFAULT 'json'",
+        "body_type VARCHAR(20) NOT NULL DEFAULT 'json'",
+    )

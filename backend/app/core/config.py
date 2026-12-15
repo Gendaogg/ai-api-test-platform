@@ -23,6 +23,7 @@ class Settings(BaseSettings):
     # 8.3 JWT 鉴权、限流与 SSRF 防护（均从 .env 读取，严禁硬编码密钥）
     auth_enabled: bool = False
     auth_guest_demo_enabled: bool = True
+    allow_public_register: bool = True
     jwt_secret_key: str = ""
     jwt_expire_minutes: int = 720
     ai_rate_limit_per_minute: int = 30

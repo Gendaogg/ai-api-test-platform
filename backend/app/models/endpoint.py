@@ -22,7 +22,10 @@ class ApiEndpoint(Base):
     params_schema: Mapped[dict[str, Any]] = mapped_column(
         JSON, default=dict, nullable=False
     )
-    body_schema: Mapped[dict[str, Any]] = mapped_column(
+    body_schema: Mapped[Any] = mapped_column(
         JSON, default=dict, nullable=False
+    )
+    tags: Mapped[list[str]] = mapped_column(
+        JSON, default=list, nullable=False
     )
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
