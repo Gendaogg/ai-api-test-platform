@@ -545,3 +545,74 @@ def test_engine_directory_remains_framework_free() -> None:
         content = py_file.read_text(encoding="utf-8")
         assert "fastapi" not in content.lower(), f"{py_file.name} must not import fastapi"
         assert "sqlalchemy" not in content.lower(), f"{py_file.name} must not import sqlalchemy"
+
+
+def test_batch_delete_endpoints_cascades_cases_and_blocks_viewer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证接口批量删除会同步级联清理关联用例与套件绑定，且拦截 viewer 越权操作。"""
+    mem_engine, TestSession = _create_isolated_db()
+    monkeypatch.setattr(settings, "auth_enabled", True)
+    monkeypatch.setattr(settings, "auth_guest_demo_enabled", True)
+    monkeypatch.setattr(settings, "jwt_secret_key", "v3_batch_delete_endpoint_secret")
+
+    def _override_get_db():
+        s = TestSession()
+        try:
+            yield s
+        finally:
+            s.close()
+
+    app.dependency_overrides[get_db] = _override_get_db
+    try:
+        client = TestClient(app)
+        admin_token = client.post(
+            "/api/auth/register", json={"username": "ep_admin", "password": "Password123"}
+        ).json()["access_token"]
+        admin_headers = {"Authorization": f"Bearer {admin_token}"}
+        guest_token = client.post("/api/auth/guest").json()["access_token"]
+        guest_headers = {"Authorization": f"Bearer {guest_token}"}
+
+        demo = client.post("/api/projects/init-demo", headers=admin_headers).json()
+        pid = demo["project"]["id"]
+        suite_id = demo["suite_id"]
+
+        eps = client.get(f"/api/projects/{pid}/endpoints", headers=admin_headers).json()
+        assert len(eps) == 3
+        del_ids = [eps[0]["id"], eps[1]["id"], eps[1]["id"]]  # 故意含重复 ID 验证去重
+        keep_id = eps[2]["id"]
+
+        # viewer 角色不允许批量删除接口（403）
+        assert (
+            client.post(
+                "/api/endpoints/batch-delete",
+                headers=guest_headers,
+                json={"endpoint_ids": del_ids},
+            ).status_code
+            == 403
+        )
+
+        # admin 批量删除前 2 个接口（关联登录 1 条 + 订单 2 条 = 3 条用例）
+        res = client.post(
+            "/api/endpoints/batch-delete",
+            headers=admin_headers,
+            json={"endpoint_ids": del_ids},
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["deleted_count"] == 2
+        assert body["deleted_cases_count"] == 3
+
+        remaining_eps = client.get(f"/api/projects/{pid}/endpoints", headers=admin_headers).json()
+        assert [e["id"] for e in remaining_eps] == [keep_id]
+
+        # SQLite 下确认关联用例与套件绑定也已干净清理，无孤儿用例
+        remaining_cases = client.get(f"/api/projects/{pid}/cases", headers=admin_headers).json()
+        assert len(remaining_cases) == 1
+        assert remaining_cases[0]["endpoint_id"] == keep_id
+
+        suite_detail = client.get(f"/api/suites/{suite_id}", headers=admin_headers).json()
+        assert suite_detail["case_count"] == 1
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+        mem_engine.dispose()

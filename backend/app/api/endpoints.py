@@ -1,6 +1,6 @@
 import httpx
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response, status
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -11,6 +11,7 @@ from app.engine.curl_parser import parse_curl_command
 from app.models.endpoint import ApiEndpoint
 from app.models.environment import Environment
 from app.models.project import Project
+from app.models.suite import SuiteCase
 from app.models.test_case import TestCase
 from app.schemas.ai import (
     AIConfigRead,
@@ -22,6 +23,8 @@ from app.schemas.ai import (
 from app.schemas.endpoint import (
     CurlImportRequest,
     CurlImportResponse,
+    EndpointBatchDelete,
+    EndpointBatchDeleteResponse,
     EndpointCreate,
     EndpointRead,
     EndpointUpdate,
@@ -418,6 +421,49 @@ def import_swagger_endpoints(
     )
 
 
+def _cascade_delete_endpoints(endpoint_ids: list[int], db: Session) -> tuple[int, int]:
+    """在单事务中删除接口并显式级联清理关联用例及套件绑定（兼容未开外键级联的 SQLite）。"""
+    unique_ids = list(dict.fromkeys(endpoint_ids))
+    rows = list(
+        db.execute(select(ApiEndpoint).where(ApiEndpoint.id.in_(unique_ids))).scalars().all()
+    )
+    if not rows:
+        return 0, 0
+
+    found_ep_ids = [row.id for row in rows]
+    related_cases = list(
+        db.execute(select(TestCase).where(TestCase.endpoint_id.in_(found_ep_ids))).scalars().all()
+    )
+    related_case_ids = [tc.id for tc in related_cases]
+
+    if related_case_ids:
+        db.execute(delete(SuiteCase).where(SuiteCase.case_id.in_(related_case_ids)))
+        for tc in related_cases:
+            db.delete(tc)
+
+    for row in rows:
+        db.delete(row)
+
+    db.commit()
+    return len(rows), len(related_cases)
+
+
+@router.post(
+    "/api/endpoints/batch-delete",
+    response_model=EndpointBatchDeleteResponse,
+    summary="批量删除选中的接口定义（同步级联清理关联测试用例）",
+)
+def batch_delete_endpoints(
+    payload: EndpointBatchDelete,
+    db: Session = Depends(get_db),
+) -> EndpointBatchDeleteResponse:
+    deleted_count, deleted_cases_count = _cascade_delete_endpoints(payload.endpoint_ids, db)
+    return EndpointBatchDeleteResponse(
+        deleted_count=deleted_count,
+        deleted_cases_count=deleted_cases_count,
+    )
+
+
 @router.get(
     "/api/endpoints/{endpoint_id}",
     response_model=EndpointRead,
@@ -463,15 +509,14 @@ def update_endpoint(
 @router.delete(
     "/api/endpoints/{endpoint_id}",
     status_code=status.HTTP_204_NO_CONTENT,
-    summary="删除接口定义",
+    summary="删除接口定义（同步级联清理关联测试用例）",
 )
 def delete_endpoint(endpoint_id: int, db: Session = Depends(get_db)) -> Response:
     endpoint = db.get(ApiEndpoint, endpoint_id)
     if not endpoint:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Endpoint not found")
 
-    db.delete(endpoint)
-    db.commit()
+    _cascade_delete_endpoints([endpoint.id], db)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 

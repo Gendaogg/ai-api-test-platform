@@ -21,6 +21,8 @@ export const endpointsApi = {
   create: (projectId, data) => request.post(`/projects/${projectId}/endpoints`, data),
   update: (endpointId, data) => request.put(`/endpoints/${endpointId}`, data),
   remove: (endpointId) => request.delete(`/endpoints/${endpointId}`),
+  batchDelete: (endpointIds) =>
+    request.post('/endpoints/batch-delete', { endpoint_ids: endpointIds }),
   diffSwagger: (projectId, data) =>
     request.post(`/projects/${projectId}/endpoints/diff-swagger`, data),
   importSwagger: (projectId, data) =>

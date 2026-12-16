@@ -25,6 +25,22 @@
         </div>
 
         <div class="toolbar-right">
+          <el-popconfirm
+            :title="batchDeleteConfirmTitle"
+            @confirm="batchDeleteSelectedEndpoints"
+          >
+            <template #reference>
+              <el-button
+                type="danger"
+                plain
+                :icon="Delete"
+                :loading="batchDeleting"
+                :disabled="!selectedEndpoints.length || isReadOnlyViewer"
+              >
+                批量删除 ({{ selectedEndpoints.length }})
+              </el-button>
+            </template>
+          </el-popconfirm>
           <el-button
             :icon="MagicStick"
             :disabled="!selectedEndpoints.length || isReadOnlyViewer"
@@ -981,6 +997,7 @@
 import { computed, nextTick, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
+  Delete,
   DocumentCopy,
   MagicStick,
   Plus,
@@ -1000,6 +1017,7 @@ const router = useRouter()
 const endpoints = ref([])
 const loading = ref(false)
 const submitting = ref(false)
+const batchDeleting = ref(false)
 
 const keyword = ref('')
 const filterMethod = ref('')
@@ -1109,6 +1127,17 @@ const totalBatchSelectedCases = computed(() => {
     }
   }
   return list
+})
+
+const batchDeleteConfirmTitle = computed(() => {
+  const epCount = selectedEndpoints.value.length
+  const totalCases = selectedEndpoints.value.reduce(
+    (sum, ep) => sum + Number(ep.case_count || 0),
+    0
+  )
+  return totalCases > 0
+    ? `确认批量删除已勾选的 ${epCount} 个接口（将同步级联清理 ${totalCases} 条关联用例）？`
+    : `确认批量删除已勾选的 ${epCount} 个接口？`
 })
 
 const availableTags = computed(() => {
@@ -1301,6 +1330,21 @@ async function deleteEndpoint(endpointId) {
   await endpointsApi.remove(endpointId)
   ElMessage.success('接口已删除')
   await fetchEndpoints()
+}
+
+async function batchDeleteSelectedEndpoints() {
+  if (!selectedEndpoints.value.length) return
+  batchDeleting.value = true
+  try {
+    const ids = selectedEndpoints.value.map((ep) => ep.id)
+    const res = await endpointsApi.batchDelete(ids)
+    const caseTip =
+      res.deleted_cases_count > 0 ? `，同步清理 ${res.deleted_cases_count} 条关联用例` : ''
+    ElMessage.success(`已批量删除 ${res.deleted_count} 个接口${caseTip}`)
+    await fetchEndpoints()
+  } finally {
+    batchDeleting.value = false
+  }
 }
 
 function openSwaggerDialog() {

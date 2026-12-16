@@ -93,6 +93,15 @@ class CurlImportResponse(BaseModel):
     message: str
 
 
+class EndpointBatchDelete(BaseModel):
+    endpoint_ids: list[int] = Field(..., min_length=1, description="待批量删除的接口 ID 列表")
+
+
+class EndpointBatchDeleteResponse(BaseModel):
+    deleted_count: int
+    deleted_cases_count: int = 0
+
+
 class SwaggerImportRequest(BaseModel):
     spec: dict[str, Any] | None = Field(
         default=None,
