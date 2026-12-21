@@ -38,6 +38,8 @@ export const casesApi = {
   list: (projectId, params = {}) => request.get(`/projects/${projectId}/cases`, { params }),
   lineage: (projectId, params = {}) =>
     request.get(`/projects/${projectId}/cases/lineage`, { params }),
+  previewLineage: (projectId, data) =>
+    request.post(`/projects/${projectId}/cases/preview-lineage`, data),
   applyTopologicalOrder: (projectId, data = {}) =>
     request.post(`/projects/${projectId}/cases/apply-topological-order`, data),
   debug: (projectId, data) => request.post(`/projects/${projectId}/cases/debug`, data),

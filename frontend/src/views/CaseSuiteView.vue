@@ -340,6 +340,14 @@
         <el-form-item label="Headers">
           <el-input v-model="caseForm.headersText" type="textarea" :rows="2" />
         </el-form-item>
+        <el-form-item label="Path Params">
+          <el-input
+            v-model="caseForm.pathParamsText"
+            type="textarea"
+            :rows="2"
+            placeholder='可选：仅当前用例局部覆写路径 {{id}} 占位符（不污染全局上下文），如 {"id": 99999999}；正向复用上游时留 {}'
+          />
+        </el-form-item>
         <el-form-item label="Query Params">
           <el-input v-model="caseForm.paramsText" type="textarea" :rows="2" />
         </el-form-item>
@@ -889,6 +897,7 @@ const caseForm = reactive({
   enabled: true,
   body_type: 'json',
   headersText: '{}',
+  pathParamsText: '{}',
   paramsText: '{}',
   bodyText: '{}',
   extractors: [],
@@ -1188,6 +1197,12 @@ function formatAllCaseJson() {
     return
   }
   try {
+    caseForm.pathParamsText = JSON.stringify(JSON.parse(caseForm.pathParamsText || '{}'), null, 2)
+  } catch {
+    ElMessage.warning('Path Params 不是合法 JSON，无法格式化')
+    return
+  }
+  try {
     caseForm.paramsText = JSON.stringify(JSON.parse(caseForm.paramsText || '{}'), null, 2)
   } catch {
     ElMessage.warning('Query Params 不是合法 JSON，无法格式化')
@@ -1213,6 +1228,7 @@ function openCaseDrawer(row = null) {
   caseForm.enabled = row ? row.enabled !== false : true
   caseForm.body_type = row?.body_type || 'json'
   caseForm.headersText = JSON.stringify(row?.request_headers || {}, null, 2)
+  caseForm.pathParamsText = JSON.stringify(row?.path_params || {}, null, 2)
   caseForm.paramsText = JSON.stringify(row?.request_params || {}, null, 2)
   if (caseForm.body_type === 'raw' && typeof row?.request_body === 'string') {
     caseForm.bodyText = row.request_body
@@ -1303,9 +1319,10 @@ function buildCasePayloadFromForm() {
     return null
   }
   const request_headers = parseJsonObject(caseForm.headersText, 'Headers')
+  const path_params = parseJsonObject(caseForm.pathParamsText, 'Path Params')
   const request_params = parseJsonObject(caseForm.paramsText, 'Query Params')
   const parsedBody = parseCaseBody(caseForm.bodyText, caseForm.body_type)
-  if (!request_headers || !request_params || !parsedBody.ok) return null
+  if (!request_headers || !path_params || !request_params || !parsedBody.ok) return null
 
   const extractors = caseForm.extractors
     .filter((e) => e.var_name.trim())
@@ -1345,6 +1362,7 @@ function buildCasePayloadFromForm() {
     enabled: Boolean(caseForm.enabled),
     body_type: caseForm.body_type || 'json',
     request_headers,
+    path_params,
     request_params,
     request_body: parsedBody.value,
     extractors,
@@ -1389,6 +1407,7 @@ async function runCaseDebug() {
       name: formPayload.name,
       body_type: formPayload.body_type,
       request_headers: formPayload.request_headers,
+      path_params: formPayload.path_params,
       request_params: formPayload.request_params,
       request_body: formPayload.request_body,
       extractors: formPayload.extractors,

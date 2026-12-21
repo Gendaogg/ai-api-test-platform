@@ -681,6 +681,18 @@
           </span>
         </div>
 
+        <el-alert
+          v-if="aiMeta?.extractor_warnings?.length"
+          type="warning"
+          show-icon
+          :closable="false"
+          :title="`探针反查提示（${aiMeta.extractor_warnings.length} 项待核对）`"
+        >
+          <ul class="warning-list">
+            <li v-for="(w, wi) in aiMeta.extractor_warnings" :key="wi">{{ w }}</li>
+          </ul>
+        </el-alert>
+
         <el-table
           ref="aiTableRef"
           :data="aiPreviewCases"
@@ -696,6 +708,10 @@
           <el-table-column type="expand">
             <template #default="{ row }">
               <div class="expand-detail">
+                <div v-if="Object.keys(row.path_params || {}).length">
+                  <strong>Path Params：</strong>
+                  <span class="mono-text">{{ JSON.stringify(row.path_params) }}</span>
+                </div>
                 <div><strong>Headers：</strong><span class="mono-text">{{ JSON.stringify(row.request_headers) }}</span></div>
                 <div><strong>Params：</strong><span class="mono-text">{{ JSON.stringify(row.request_params) }}</span></div>
                 <div><strong>Body：</strong><span class="mono-text">{{ JSON.stringify(row.request_body) }}</span></div>
@@ -821,7 +837,45 @@
               :disabled="batchRunning"
             />
             <span class="muted">
-              预计约 {{ batchItems.length * batchForm.count }} 条（含正向 / 边界 / 安全）
+              预计约 {{ batchItems.length * batchForm.count }} 条（按 T0鉴权 → T1创建/读 → T2详改/刷新 → T3清理 分层链式生成）
+            </span>
+          </div>
+
+          <div class="batch-probe-bar">
+            <el-switch
+              v-model="batchForm.autoProbe"
+              size="small"
+              :disabled="batchRunning || !projectEnvs.length"
+              active-text="白盒链式接力试跑（推荐）"
+              inactive-text="纯文档生成"
+            />
+            <el-select
+              v-model="batchForm.probeEnvId"
+              placeholder="选择试跑环境"
+              size="small"
+              style="width: 220px"
+              :disabled="batchRunning || !batchForm.autoProbe || !projectEnvs.length"
+            >
+              <el-option
+                v-for="env in projectEnvs"
+                :key="env.id"
+                :label="`${env.name} (${env.base_url})`"
+                :value="env.id"
+              />
+            </el-select>
+            <el-checkbox
+              v-if="batchForm.autoProbe"
+              v-model="batchForm.skipDestructiveProbe"
+              size="small"
+              :disabled="batchRunning"
+            >
+              跳过 DELETE / 登出试跑
+            </el-checkbox>
+            <span v-if="!projectEnvs.length" class="probe-warn">
+              当前项目暂无环境，已切换为纯文档生成
+            </span>
+            <span v-else-if="batchForm.autoProbe" class="muted">
+              真实 Token/ID 仅在服务端内存会话中接力，不透传给前端与大模型
             </span>
           </div>
 
@@ -838,7 +892,7 @@
               :disabled="!batchItems.length"
               @click="startBatchAiGenerate"
             >
-              {{ batchCompletedCount > 0 ? '继续 / 补跑未完成项' : '开始批量生成' }}
+              {{ batchCompletedCount > 0 ? '继续 / 补跑未完成项' : '开始分层链式生成' }}
             </el-button>
             <el-button
               v-else
@@ -863,6 +917,31 @@
           </div>
         </div>
 
+        <!-- 入库前静态血缘体检横幅 -->
+        <div v-if="batchLineageReport" class="batch-lineage-box">
+          <el-alert
+            :type="batchLineageReport.issue_count === 0 ? 'success' : 'warning'"
+            show-icon
+            :closable="false"
+            :title="
+              batchLineageReport.issue_count === 0
+                ? `入库前血缘预检通过：已勾选的 ${batchLineageReport.total_cases} 条用例变量链路完整（0 断链 · 0 乱序）`
+                : `入库前血缘预检发现 ${batchLineageReport.issue_count} 处断链/顺序风险（共 ${batchLineageReport.total_cases} 条已勾选用例）`
+            "
+          >
+            <template v-if="batchLineageReport.issues?.length">
+              <ul class="warning-list">
+                <li v-for="(issue, idx) in batchLineageReport.issues.slice(0, 6)" :key="idx">
+                  {{ issue.message }}
+                </li>
+                <li v-if="batchLineageReport.issues.length > 6" class="muted">
+                  ... 其余 {{ batchLineageReport.issues.length - 6 }} 项风险
+                </li>
+              </ul>
+            </template>
+          </el-alert>
+        </div>
+
         <el-collapse v-model="batchExpandedIds" class="batch-collapse">
           <el-collapse-item
             v-for="item in batchItems"
@@ -872,6 +951,9 @@
             <template #title>
               <div class="batch-item-header">
                 <div class="batch-item-left">
+                  <el-tag :type="item.tierTagType" effect="plain" size="small">
+                    {{ item.tierLabel }}
+                  </el-tag>
                   <el-tag :type="batchStatusTagType(item.status)" effect="light" size="small">
                     {{ batchStatusLabel(item.status) }}
                   </el-tag>
@@ -882,6 +964,38 @@
                   <span class="batch-ep-name">{{ item.endpoint.name }}</span>
                 </div>
                 <div class="batch-item-right">
+                  <el-tag
+                    v-if="item.probeSummary?.ok"
+                    :type="item.probeSummary.status_code >= 200 && item.probeSummary.status_code < 300 ? 'success' : 'warning'"
+                    effect="plain"
+                    size="small"
+                  >
+                    探针 {{ item.probeSummary.status_code }}
+                  </el-tag>
+                  <el-tag
+                    v-else-if="item.probeSummary?.skipped"
+                    type="info"
+                    effect="plain"
+                    size="small"
+                  >
+                    跳过试跑
+                  </el-tag>
+                  <el-tag
+                    v-if="item.relayVarNames?.length"
+                    type="primary"
+                    effect="plain"
+                    size="small"
+                  >
+                    接力: {{ item.relayVarNames.join(', ') }}
+                  </el-tag>
+                  <el-tag
+                    v-if="item.extractorWarnings?.length"
+                    type="warning"
+                    effect="light"
+                    size="small"
+                  >
+                    {{ item.extractorWarnings.length }} 项待核对
+                  </el-tag>
                   <span v-if="item.status === 'success'" class="muted">
                     已选 {{ item.cases.filter((c) => c._selected).length }} / {{ item.cases.length }} 条
                   </span>
@@ -908,66 +1022,84 @@
                 :title="`生成失败：${item.error}`"
               />
               <div v-else-if="item.status === 'running'" class="muted" style="padding: 8px 4px">
-                正在调用大模型生成并执行 Pydantic 结构化校验...
+                正在执行白盒采样、大模型生成与真实响应反查自愈校验...
               </div>
               <div v-else-if="item.status === 'pending'" class="muted" style="padding: 8px 4px">
-                排队等待中...
+                排队等待中（将在上游分层完成后接力执行）...
               </div>
               <div v-else-if="item.status === 'cancelled'" class="muted" style="padding: 8px 4px">
                 已中止，可点击右侧「重试」单独生成。
               </div>
 
-              <el-table
-                v-else-if="item.cases.length"
-                :data="item.cases"
-                border
-                stripe
-                size="small"
-              >
-                <el-table-column width="48" align="center">
-                  <template #header>
-                    <el-checkbox
-                      :model-value="item.cases.every((c) => c._selected)"
-                      :indeterminate="item.cases.some((c) => c._selected) && !item.cases.every((c) => c._selected)"
-                      @change="(val) => toggleGroupCases(item, val)"
-                    />
-                  </template>
-                  <template #default="{ row }">
-                    <el-checkbox v-model="row._selected" />
-                  </template>
-                </el-table-column>
-                <el-table-column type="expand">
-                  <template #default="{ row }">
-                    <div class="expand-detail">
-                      <div><strong>Headers：</strong><span class="mono-text">{{ JSON.stringify(row.request_headers) }}</span></div>
-                      <div><strong>Params：</strong><span class="mono-text">{{ JSON.stringify(row.request_params) }}</span></div>
-                      <div><strong>Body：</strong><span class="mono-text">{{ JSON.stringify(row.request_body) }}</span></div>
-                      <div><strong>提取规则：</strong><span class="mono-text">{{ JSON.stringify(row.extractors) }}</span></div>
-                      <div><strong>断言规则：</strong><span class="mono-text">{{ JSON.stringify(row.assertions) }}</span></div>
-                    </div>
-                  </template>
-                </el-table-column>
-                <el-table-column prop="category" label="分类" width="92" align="center">
-                  <template #default="{ row }">
-                    <el-tag :type="categoryTagType(row.category)" effect="plain" size="small">
-                      {{ categoryLabel(row.category) }}
-                    </el-tag>
-                  </template>
-                </el-table-column>
-                <el-table-column label="用例名称" min-width="210">
-                  <template #default="{ row }">
-                    <el-input v-model="row.name" size="small" />
-                  </template>
-                </el-table-column>
-                <el-table-column label="顺序" width="102" align="center">
-                  <template #default="{ row }">
-                    <el-input-number v-model="row.order_index" :min="0" size="small" style="width: 84px" />
-                  </template>
-                </el-table-column>
-                <el-table-column label="断言数" width="68" align="center">
-                  <template #default="{ row }">{{ row.assertions?.length || 0 }}</template>
-                </el-table-column>
-              </el-table>
+              <template v-else-if="item.cases.length">
+                <el-alert
+                  v-if="item.extractorWarnings?.length"
+                  type="warning"
+                  :closable="false"
+                  show-icon
+                  style="margin-bottom: 8px"
+                  title="以下提取规则或结构断言在真实探针响应中未匹配，建议入库前核对："
+                >
+                  <ul class="warning-list">
+                    <li v-for="(w, wi) in item.extractorWarnings" :key="wi">{{ w }}</li>
+                  </ul>
+                </el-alert>
+
+                <el-table
+                  :data="item.cases"
+                  border
+                  stripe
+                  size="small"
+                >
+                  <el-table-column width="48" align="center">
+                    <template #header>
+                      <el-checkbox
+                        :model-value="item.cases.every((c) => c._selected)"
+                        :indeterminate="item.cases.some((c) => c._selected) && !item.cases.every((c) => c._selected)"
+                        @change="(val) => toggleGroupCases(item, val)"
+                      />
+                    </template>
+                    <template #default="{ row }">
+                      <el-checkbox v-model="row._selected" />
+                    </template>
+                  </el-table-column>
+                  <el-table-column type="expand">
+                    <template #default="{ row }">
+                      <div class="expand-detail">
+                        <div v-if="Object.keys(row.path_params || {}).length">
+                          <strong>Path Params：</strong>
+                          <span class="mono-text">{{ JSON.stringify(row.path_params) }}</span>
+                        </div>
+                        <div><strong>Headers：</strong><span class="mono-text">{{ JSON.stringify(row.request_headers) }}</span></div>
+                        <div><strong>Params：</strong><span class="mono-text">{{ JSON.stringify(row.request_params) }}</span></div>
+                        <div><strong>Body：</strong><span class="mono-text">{{ JSON.stringify(row.request_body) }}</span></div>
+                        <div><strong>提取规则：</strong><span class="mono-text">{{ JSON.stringify(row.extractors) }}</span></div>
+                        <div><strong>断言规则：</strong><span class="mono-text">{{ JSON.stringify(row.assertions) }}</span></div>
+                      </div>
+                    </template>
+                  </el-table-column>
+                  <el-table-column prop="category" label="分类" width="92" align="center">
+                    <template #default="{ row }">
+                      <el-tag :type="categoryTagType(row.category)" effect="plain" size="small">
+                        {{ categoryLabel(row.category) }}
+                      </el-tag>
+                    </template>
+                  </el-table-column>
+                  <el-table-column label="用例名称" min-width="210">
+                    <template #default="{ row }">
+                      <el-input v-model="row.name" size="small" />
+                    </template>
+                  </el-table-column>
+                  <el-table-column label="顺序" width="102" align="center">
+                    <template #default="{ row }">
+                      <el-input-number v-model="row.order_index" :min="0" size="small" style="width: 84px" />
+                    </template>
+                  </el-table-column>
+                  <el-table-column label="断言数" width="68" align="center">
+                    <template #default="{ row }">{{ row.assertions?.length || 0 }}</template>
+                  </el-table-column>
+                </el-table>
+              </template>
             </div>
           </el-collapse-item>
         </el-collapse>
@@ -978,6 +1110,13 @@
           <span class="muted" style="margin-right: auto">
             共勾选 {{ totalBatchSelectedCases.length }} 条用例等待入库
           </span>
+          <el-button
+            :disabled="!totalBatchSelectedCases.length || batchRunning"
+            :loading="batchLineageChecking"
+            @click="runBatchPreviewLineage(true)"
+          >
+            入库前血缘预检
+          </el-button>
           <el-button :disabled="batchRunning" @click="batchAiDrawerVisible = false">关闭</el-button>
           <el-button
             type="primary"
@@ -1099,10 +1238,17 @@ const batchAborted = ref(false)
 const batchSaving = ref(false)
 const batchItems = ref([])
 const batchExpandedIds = ref([])
+const batchSessionId = ref('')
+const batchProducedVars = ref([])
+const batchLineageChecking = ref(false)
+const batchLineageReport = ref(null)
 const batchForm = reactive({
   count: 4,
   model: '',
   extra_requirement: '',
+  probeEnvId: null,
+  autoProbe: false,
+  skipDestructiveProbe: true,
 })
 
 const batchSuccessCount = computed(
@@ -1546,6 +1692,7 @@ async function runAiGenerate() {
       model: res.model,
       attempts: res.attempts,
       probe_summary: res.probe_summary,
+      extractor_warnings: res.extractor_warnings || [],
     }
     aiPreviewCases.value = res.cases || []
     await nextTick()
@@ -1602,6 +1749,54 @@ function batchStatusLabel(status) {
   return map[status] || status
 }
 
+function createBatchSessionId() {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID()
+  }
+  return `batch-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`
+}
+
+function classifyBatchEndpoint(ep) {
+  const path = String(ep.path || '').toLowerCase()
+  const method = String(ep.method || 'GET').toUpperCase()
+  const hasPathParam = path.includes('{{') || /\{[a-z0-9_]+\}/i.test(path)
+
+  if (
+    path.includes('/login') ||
+    path.includes('/signin') ||
+    path.includes('/sign-in') ||
+    path.includes('/oauth/token') ||
+    path.includes('/auth/token') ||
+    path.endsWith('login')
+  ) {
+    return { tier: 0, subPriority: 0, tierLabel: 'T0 鉴权', tierTagType: 'primary' }
+  }
+  if (
+    method === 'DELETE' ||
+    path.includes('/logout') ||
+    path.includes('/signout') ||
+    path.includes('/sign-out') ||
+    path.includes('/revoke')
+  ) {
+    return {
+      tier: 3,
+      subPriority: path.includes('logout') || path.includes('signout') ? 2 : 1,
+      tierLabel: 'T3 清理',
+      tierTagType: 'danger',
+    }
+  }
+  if (path.includes('refresh')) {
+    return { tier: 2, subPriority: 0, tierLabel: 'T2 详改', tierTagType: 'warning' }
+  }
+  if (method === 'POST' && !hasPathParam) {
+    return { tier: 1, subPriority: 0, tierLabel: 'T1 创建', tierTagType: 'success' }
+  }
+  if (method === 'GET' && !hasPathParam) {
+    return { tier: 1, subPriority: 1, tierLabel: 'T1 列表', tierTagType: 'success' }
+  }
+  return { tier: 2, subPriority: 1, tierLabel: 'T2 详改', tierTagType: 'warning' }
+}
+
 async function openBatchAiDrawer() {
   if (!selectedEndpoints.value.length) return
   if (selectedEndpoints.value.length > MAX_BATCH_ENDPOINTS) {
@@ -1611,56 +1806,105 @@ async function openBatchAiDrawer() {
     return
   }
 
-  // 登录类接口排最前，普通业务接口居中，登出类接口排最后（避免中途销毁 Session 导致后续 401）
-  const priorityOf = (ep) => {
-    const p = ep.path.toLowerCase()
-    if (p.includes('login')) return 0
-    if (p.includes('logout')) return 2
-    return 1
-  }
-  const ordered = [...selectedEndpoints.value].sort(
-    (a, b) => priorityOf(a) - priorityOf(b) || a.id - b.id
-  )
+  // 四层 RESTful 分层排序：T0 鉴权登录 -> T1 无参创建/列表 -> T2 带参详改/刷新 -> T3 DELETE/登出
+  const ordered = [...selectedEndpoints.value]
+    .map((ep) => ({ ep, meta: classifyBatchEndpoint(ep) }))
+    .sort(
+      (a, b) =>
+        a.meta.tier - b.meta.tier ||
+        a.meta.subPriority - b.meta.subPriority ||
+        a.ep.id - b.ep.id
+    )
 
-  batchItems.value = ordered.map((ep, idx) => ({
+  batchItems.value = ordered.map(({ ep, meta }, idx) => ({
     orderOffset: idx * 100,
+    tier: meta.tier,
+    subPriority: meta.subPriority,
+    tierLabel: meta.tierLabel,
+    tierTagType: meta.tierTagType,
     endpoint: ep,
     status: 'pending',
     error: '',
+    probeSummary: null,
+    relayVarNames: [],
+    extractorWarnings: [],
     cases: [],
   }))
   batchExpandedIds.value = []
   batchAborted.value = false
+  batchSessionId.value = createBatchSessionId()
+  batchProducedVars.value = []
+  batchLineageReport.value = null
   batchForm.count = 4
   batchForm.extra_requirement = ''
+  batchForm.skipDestructiveProbe = true
   batchAiDrawerVisible.value = true
 
   try {
-    const cfg = await aiApi.getConfig()
+    const [cfg, envList] = await Promise.all([
+      aiApi.getConfig(),
+      projectState.currentProjectId
+        ? envsApi.list(projectState.currentProjectId)
+        : Promise.resolve([]),
+    ])
     aiConfig.value = cfg
+    projectEnvs.value = envList
     if (!batchForm.model) {
       batchForm.model = cfg.default_model
     }
+    if (!envList.some((e) => e.id === batchForm.probeEnvId)) {
+      batchForm.probeEnvId = envList.length > 0 ? envList[0].id : null
+    }
+    batchForm.autoProbe = envList.length > 0
   } catch {
     // 忽略配置拉取失败
   }
 }
 
+function recordProducedVarsFromItem(item) {
+  const varSet = new Set(batchProducedVars.value)
+  for (const name of item.relayVarNames || []) {
+    if (name) varSet.add(name)
+  }
+  for (const c of item.cases || []) {
+    for (const ext of c.extractors || []) {
+      if (ext?.var_name) varSet.add(String(ext.var_name).trim())
+    }
+  }
+  batchProducedVars.value = Array.from(varSet).sort()
+}
+
 async function runSingleBatchItem(item) {
   item.status = 'running'
   item.error = ''
+  item.probeSummary = null
+  item.relayVarNames = []
+  item.extractorWarnings = []
   try {
-    const res = await endpointsApi.aiGenerateCases(item.endpoint.id, {
+    const useAutoProbe = Boolean(batchForm.autoProbe && batchForm.probeEnvId)
+    const reqBody = {
       count: batchForm.count,
       extra_requirement: batchForm.extra_requirement.trim() || null,
       model: batchForm.model.trim() || null,
-    })
+      extra_produced_vars: [...batchProducedVars.value],
+    }
+    if (useAutoProbe) {
+      reqBody.probe_env_id = batchForm.probeEnvId
+      reqBody.auto_probe = true
+      reqBody.skip_destructive_probe = batchForm.skipDestructiveProbe
+      reqBody.batch_session_id = batchSessionId.value
+    }
+    const res = await endpointsApi.aiGenerateCases(item.endpoint.id, reqBody)
+    item.probeSummary = res.probe_summary || null
+    item.relayVarNames = res.extracted_relay_var_names || []
+    item.extractorWarnings = res.extractor_warnings || []
     item.cases = (res.cases || []).map((c, idx) => ({
       ...c,
       order_index: item.orderOffset + (idx + 1) * 10,
       _selected: true,
     }))
     item.status = 'success'
+    recordProducedVarsFromItem(item)
     if (!batchExpandedIds.value.includes(item.endpoint.id)) {
       batchExpandedIds.value.push(item.endpoint.id)
     }
@@ -1673,26 +1917,13 @@ async function runSingleBatchItem(item) {
   }
 }
 
-async function startBatchAiGenerate() {
-  const queue = batchItems.value.filter((i) => i.status !== 'success')
-  if (!queue.length) {
-    ElMessage.info('所有选中接口均已生成完毕')
-    return
-  }
-
-  for (const item of queue) {
-    item.status = 'pending'
-    item.error = ''
-  }
-
-  batchRunning.value = true
-  batchAborted.value = false
+async function runBatchQueueWithConcurrency(items, concurrency) {
+  if (!items.length) return
   let cursor = 0
-
   async function worker() {
-    while (cursor < queue.length) {
+    while (cursor < items.length) {
       if (batchAborted.value) break
-      const current = queue[cursor++]
+      const current = items[cursor++]
       if (batchAborted.value) {
         current.status = 'cancelled'
         continue
@@ -1700,10 +1931,85 @@ async function startBatchAiGenerate() {
       await runSingleBatchItem(current)
     }
   }
+  const workerCount = Math.min(concurrency, items.length)
+  await Promise.all(Array.from({ length: workerCount }, () => worker()))
+}
+
+async function runBatchPreviewLineage(notify = false) {
+  const selected = totalBatchSelectedCases.value
+  if (!projectState.currentProjectId || !selected.length) {
+    batchLineageReport.value = null
+    return
+  }
+  batchLineageChecking.value = true
+  try {
+    const casesPayload = selected.map((c, idx) => ({
+      temp_id: idx + 1,
+      endpoint_id: c.endpoint_id,
+      name: c.name,
+      order_index: c.order_index,
+      request_headers: c.request_headers || {},
+      path_params: c.path_params || {},
+      request_params: c.request_params || {},
+      request_body: c.request_body ?? {},
+      extractors: c.extractors || [],
+      assertions: c.assertions || [],
+    }))
+    const report = await casesApi.previewLineage(projectState.currentProjectId, {
+      env_id: batchForm.probeEnvId || null,
+      include_existing_cases: true,
+      cases: casesPayload,
+    })
+    batchLineageReport.value = report
+    if (notify) {
+      if (report.issue_count === 0) {
+        ElMessage.success('入库前血缘预检通过：0 断链、0 乱序')
+      } else {
+        ElMessage.warning(`血缘预检发现 ${report.issue_count} 处风险，请查看横幅明细`)
+      }
+    }
+  } finally {
+    batchLineageChecking.value = false
+  }
+}
+
+async function startBatchAiGenerate() {
+  const queue = batchItems.value.filter((i) => i.status !== 'success')
+  if (!queue.length) {
+    ElMessage.info('所有选中接口均已生成完毕')
+    return
+  }
+
+  if (!batchSessionId.value) {
+    batchSessionId.value = createBatchSessionId()
+  }
+  batchLineageReport.value = null
+  for (const item of queue) {
+    item.status = 'pending'
+    item.error = ''
+  }
+
+  batchRunning.value = true
+  batchAborted.value = false
 
   try {
-    const workerCount = Math.min(BATCH_CONCURRENCY, queue.length)
-    await Promise.all(Array.from({ length: workerCount }, () => worker()))
+    // 分层串行推进，保证上游鉴权/创建接口先提取变量并写入接力会话，下游再消费
+    const stages = [
+      { items: queue.filter((i) => i.tier === 0), concurrency: 1 },
+      { items: queue.filter((i) => i.tier === 1 && i.subPriority === 0), concurrency: 1 },
+      {
+        items: queue.filter((i) => i.tier === 1 && i.subPriority !== 0),
+        concurrency: BATCH_CONCURRENCY,
+      },
+      { items: queue.filter((i) => i.tier === 2), concurrency: BATCH_CONCURRENCY },
+      { items: queue.filter((i) => i.tier >= 3), concurrency: BATCH_CONCURRENCY },
+    ]
+
+    for (const stage of stages) {
+      if (batchAborted.value) break
+      await runBatchQueueWithConcurrency(stage.items, stage.concurrency)
+    }
+
     if (batchAborted.value) {
       for (const item of queue) {
         if (item.status === 'pending') item.status = 'cancelled'
@@ -1713,6 +2019,9 @@ async function startBatchAiGenerate() {
       ElMessage.success(
         `批量生成完成：成功 ${batchSuccessCount.value} 个接口，失败 ${batchFailedCount.value} 个接口`
       )
+      if (totalBatchSelectedCases.value.length) {
+        await runBatchPreviewLineage(false)
+      }
     }
   } finally {
     batchRunning.value = false
@@ -1728,6 +2037,9 @@ async function retrySingleBatchItem(item) {
   batchRunning.value = true
   try {
     await runSingleBatchItem(item)
+    if (totalBatchSelectedCases.value.length) {
+      await runBatchPreviewLineage(false)
+    }
   } finally {
     batchRunning.value = false
   }
@@ -1954,6 +2266,28 @@ async function saveSelectedBatchCases() {
   align-items: center;
   gap: 12px;
   padding-top: 4px;
+}
+
+.batch-probe-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 8px 10px;
+  background: #ffffff;
+  border: 1px solid #e5e7eb;
+  border-radius: 6px;
+}
+
+.batch-lineage-box {
+  margin-top: -2px;
+}
+
+.warning-list {
+  margin: 4px 0 0 18px;
+  padding: 0;
+  font-size: 12px;
+  line-height: 1.5;
 }
 
 .batch-collapse {
