@@ -14,9 +14,10 @@ from pydantic import ValidationError
 
 from app.core.config import settings
 from app.core.security import SSRFBlockedError, validate_outbound_url
-from app.engine.context import RuntimeContext
+from app.engine.assertion import evaluate_assertions
+from app.engine.context import VAR_PATTERN, RuntimeContext
 from app.engine.executor import METHODS_WITHOUT_EMPTY_BODY, _build_url
-from app.engine.extractor import parse_cookies_from_headers
+from app.engine.extractor import extract_variables, parse_cookies_from_headers
 from app.engine.sanitizer import (
     sanitize_data,
     sanitize_log_for_ai,
@@ -31,6 +32,21 @@ PLACEHOLDER_API_KEYS = {"", "your_api_key_here", "changeme"}
 MAX_DIAGNOSIS_BODY_CHARS = 3000
 MAX_PROBE_BODY_CHARS = 1500
 MODELS_CACHE_TTL_SECONDS = 300.0
+BATCH_RELAY_TTL_SECONDS = 900.0
+MAX_BATCH_RELAY_SESSIONS = 100
+
+_UNIQUE_EMAIL_KEYS = {"email", "mail", "user_email", "account_email"}
+_UNIQUE_PHONE_KEYS = {"phone", "mobile", "telephone", "phone_number", "mobile_number"}
+_UNIQUE_IDENT_KEYS = {
+    "username",
+    "user_name",
+    "account",
+    "login_name",
+    "slug",
+    "code",
+    "invite_code",
+    "handle",
+}
 
 # 过滤明显的非对话模型（向量、重排、语音、生图、审核等），保持下拉列表聚焦于 Chat 模型
 _NON_CHAT_MODEL_SUBSTRINGS = (
@@ -61,6 +77,9 @@ _NON_CHAT_MODEL_SUBSTRINGS = (
 _MODELS_CACHE_LOCK = threading.Lock()
 _MODELS_CACHE: dict[tuple[str, str], tuple[float, list[str]]] = {}
 
+_BATCH_RELAY_LOCK = threading.Lock()
+_BATCH_RELAY_SESSIONS: dict[str, tuple[float, dict[str, Any]]] = {}
+
 FAILURE_DIAGNOSIS_SYSTEM_PROMPT = """你是一名资深的测试开发工程师（SDET）与后端故障排查专家。
 请根据提供的接口自动化测试失败现场（接口定义、实际请求快照、响应状态/响应体、断言失败明细、异常信息），输出一份简洁、专业、可直接落地的中文 Markdown 诊断报告。
 
@@ -87,21 +106,31 @@ CASE_GENERATION_SYSTEM_PROMPT = """你是一名资深测试开发工程师（SDE
 【防幻觉红线（极其重要）】
 1. 下面给出的字段格式仅用于说明 JSON 语法，**严禁照抄示例中的业务字段名（例如 $.code、$.data.access_token、4001 等）**！
 2. 如果用户输入中提供了「实时探针采样响应（live_probe_sample）」或「项目级响应规范（project_convention）」或接口 description 中明确写了返回字段，请**严格按实际提供的真实字段结构、状态码和 Cookie/Header** 来设计断言与提取规则。
-   - **状态码精确匹配**：若 `live_probe_sample.status_code` 是 2xx（如 200、201、204），正向用例必须严格断言该真实状态码（如 201 就断言 `eq 201`，204 就断言 `eq 204` 且不要对空响应体写 jsonpath 断言）；若探针状态码为 401/403（未鉴权样本），切勿将 401 当成正向预期。
+   - **状态码与嵌套路径精确匹配**：若 `live_probe_sample.status_code` 是 2xx（如 200、201、204），正向用例必须严格断言该真实状态码（如 201 就断言 `eq 201`，204 就断言 `eq 204` 且不要对空响应体写 jsonpath 断言）；所有 `extractors` 和 `jsonpath` 断言必须**逐层严格匹配 `live_probe_sample.response_body_sample` 中的真实嵌套层级**（例如真实返回 `{"data": {"tokens": {"access_token": "...", "refresh_token": "..."}}}` 时，必须写 `$.data.tokens.access_token` 和 `$.data.tokens.refresh_token`，严禁臆想拍平为 `$.data.refresh_token`）；若探针状态码为 401/403（未鉴权样本），切勿将 401 当成正向预期。
    - 例如：若真实响应直接平铺返回 {"id": "...", "email": "..."}，则断言 $.id exists，绝不要凭空捏造 $.code 或 $.data；
    - 例如：若探针检测到下发了 Cookie（如 SESSION_ID），则使用 {"var_name": "session_id", "source": "cookie", "expression": "SESSION_ID"} 提取。
 3. 如果接口信息、项目规范和探针中**均未提供响应体结构**，请遵循保守断言原则：只断言确定的 status_code（异常场景可用 neq 200 或合理的 4xx）与 response_time，**禁止凭空臆造不存在的 jsonpath 字段或业务错误码**！
-4. **异常响应（4xx/5xx）不猜 Body 与状态码**：
-   - 异常状态码必须优先选用接口「【预期响应】」中实际列出的状态码（例如文档仅列了 401 而未列 400 时，异常用例应断言 401，不要硬猜 400）；
-   - 除非文档的「【预期响应】」或探针中明确给出了该 4xx/5xx 状态码的 JSON 响应体结构，否则异常用例**只能断言 `status_code` 和 `response_time`**，严禁臆造 `$.error`、`$.message`、`$.status`、`$.timestamp` 或对报错文案做脆弱的子串 `contains` 断言！
+4. **异常响应（4xx/5xx）与响应头防幻觉红线**：
+   - 异常状态码必须优先选用接口「【预期响应】」中实际列出的状态码（参数校验类异常可用 `in: [400, 422]` 兼容不同框架差异；文档仅列了 401 未列 400 时不要硬猜 400）；
+   - **严禁对 4xx/5xx 报错提示文案写精确 `eq` 或 `contains`**：`$.message` / `$.msg` / `$.detail` 等文案极易变化，异常用例应仅断言 `status_code`、`response_time` 及文档/探针明确的非 0 错误码（如 `$.code neq 0`）或 `$.message exists: true`，**禁止写死任何具体中英文报错句子或子串**！
+   - **严禁臆造文档/探针未声明的响应头**：禁止凭空断言 `X-Content-Type-Options`、`X-Frame-Options`、`X-Request-Id`、`Server` 等未在文档或探针中出现的响应头；
+   - **断言响应头/Cookie 不存在必须使用 `exists: false`**：例如校验安全用例未下发 `Set-Cookie` 时，必须写 `{"type": "header", "expression": "Set-Cookie", "operator": "exists", "expected": false}`，**严禁对可能不存在的 Header/Cookie 使用 `operator: "neq"`**（不存在时会因取值失败而报错）！
 5. **不把 Schema 示例/枚举首项当真实值硬编码 `eq`**：
    - 对于 `id`、`name`、`created_at` 等依赖数据库真实状态的返回字段，应使用 `exists`（`expected: true`）；对于文档明确给出枚举集合的字段（如 `role` 枚举 `["ADMIN", "USER", "ROOT"]`），优先使用 `in` 操作符校验其落在合法枚举内，**禁止拿枚举首项（如 `"ROOT"`）写死 `eq`**；只有本次请求入参明确传入的字段才适合用 `eq` 校验。
    - 查询列表接口（返回数组）在未确保一定有数据时，不要强行断言 `$.[0].id exists`，可断言 `status_code`、`response_time` 或在确认有数据时使用 `length_gt`。
    - 边界用例只针对文档明确写出的约束（`required` / `minLength` / `maxLength` / `format` / `enum`），禁止编造文档未声明的规则（如自创“不能包含大写字母”）。
-6. **跨接口变量名强制对齐与动态防冲突函数（极其重要）**：
-   - 若输入提供了 `available_env_vars`，引用环境测试账号或全局变量时**必须严格使用其中真实存在的变量名**（如 `{{email}}`、`{{password}}`），严禁编造不存在的变量名（如 `{{global_test_email}}`）；注意只有登录/鉴权接口才使用环境里的已有账号，**「创建/注册新资源」的正向用例请优先使用引擎内置动态函数生成唯一值**（如 `{{$random_email}}`、`org_{{$uuid_short}}`、`{{$timestamp}}`、`{{$random_int(1000,9999)}}`、`{{$random_phone}}`），彻底避免多次回归撞 409 冲突！
-   - **动态函数断言约束**：由于内置动态函数每次渲染都会生成新值，**严禁在 `assertions.expected` 中直接写 `{{$random_email}}` 等动态函数做 `eq` 断言**（应使用 `exists` 断言或先提取返回字段供下游校验）。
-   - 若输入提供了 `project_path_vars`（项目接口路径中实际使用的路径占位符，如 `["oid", "uid"]`），则上游创建/查询接口提取资源 ID 时**必须优先使用匹配的变量名**（如组织 ID 提取为 `oid`、用户 ID 提取为 `uid`），不要另起 `org_id` / `user_id` 导致下游 `{{oid}}` / `{{uid}}` 无法渲染！
+6. **跨接口变量契约对齐、动态唯一值防冲突与回显断言（极其重要）**：
+   - 若输入提供了 `available_env_vars`，引用环境测试账号或全局变量时**必须严格使用其中真实存在的变量名**（如 `{{email}}`、`{{password}}`），严禁编造不存在的变量名（如 `{{global_test_email}}`）；
+   - 若输入提供了 `project_required_vars`（全项目下游接口实际消费的变量清单，如 `["token", "refresh_token", "post_id"]`），且当前接口是登录/鉴权/创建资源类接口，则正向用例的 `extractors` **必须按完全一致的变量名提取**本接口响应中能够提供的所有必需变量（例如项目需要 `token` 与 `refresh_token`，登录正向用例就必须同时提取 `var_name: "token"` 和 `var_name: "refresh_token"`）；
+   - 若输入提供了 `existing_produced_vars`（项目存量用例或本批上游刚生成的用例已产出的变量清单），则下游接口引用鉴权凭证或资源 ID 时**必须直接复用其中已存在的变量名**（优先复用 `existing_produced_vars` 与 `available_env_vars`），严禁擅自另起别名导致下游断链！
+   - 若输入提供了 `project_path_vars`（项目接口路径中实际使用的路径占位符，如 `["oid", "uid", "post_id"]`），则上游创建/查询接口提取资源 ID 时**必须优先使用匹配的变量名**（如组织 ID 提取为 `oid`、帖子 ID 提取为 `post_id`），不要另起 `org_id` 导致下游 `{{oid}}` 无法渲染！
+   - **所有非登录类 `POST` 创建/注册接口防唯一性冲突**：注册账号、创建组织/标签/商品等 `POST` 接口的正向用例中，对 `email`、`phone`、`mobile`、`username`、`slug`、`code` 等可能带唯一索引的字段**必须使用引擎内置动态函数**（如 `{{$random_email}}`、`{{$random_phone}}`、`user_{{$uuid_short(8)}}`、`{{$timestamp}}`、`{{$random_int(1000,9999)}}`），确保重复回归 100 次也不撞 400/409！
+   - **动态函数回显断言规范**：由于内置动态函数每次渲染都会产生新值，**严禁在 `assertions.expected` 中直接再写 `{{$random_email}}`**；若需校验响应体原样回显了本次动态生成的请求字段，请使用引擎自动注入的请求回显变量 `{{_req_<字段名>}}`（例如请求体传 `"email": "{{$random_email}}"`，断言写 `{"type": "jsonpath", "expression": "$.data.email", "operator": "eq", "expected": "{{_req_email}}"}`），或使用 `exists: true`！
+7. **用例级路径参数覆写（`path_params`）**：
+   - 当接口路径包含 `{{id}}` / `{{post_id}}` 等路径占位符时，每条用例均支持可选字段 `"path_params"`（字典，默认 `{}`），用于仅在当前用例中局部覆写路径占位符，不会污染全局上下文：
+     - `functional` 正向用例：`path_params` 保持 `{}`，自动消费上游用例提取的真实资源 ID；
+     - `boundary` 边界用例：可通过 `"path_params": {"id": "invalid_id"}` 或 `{"id": -1}` 构造非法路径参数；
+     - `security` 越权/不存在资源用例：可通过 `"path_params": {"id": 99999999}` 构造不存在的资源 ID，避免路径保留未渲染的 `{{id}}`！
 
 【字段 Schema 严格规范】
 每条用例对象必须包含：
@@ -109,6 +138,7 @@ CASE_GENERATION_SYSTEM_PROMPT = """你是一名资深测试开发工程师（SDE
 - "category": 仅允许 "functional" | "boundary" | "security"
 - "order_index": 非负整数，正向基础用例排在前面（如 10, 20, 30...）
 - "request_headers": JSON 对象（字典），可用 "{{token}}" 或 "SESSION_ID={{session_id}}" 等占位符，无则 {}
+- "path_params": JSON 对象（字典），仅当前用例局部覆写 URL 路径中的 {{var}} 占位符（如 {"id": 99999999}），正向复用上游变量时填 {}
 - "request_params": JSON 对象（字典），Query 参数，无则 {}
 - "request_body": JSON 对象（字典），JSON 请求体，GET/DELETE 请求请填 {}
 - "extractors": 数组，元素格式为 {"var_name": "<变量名>", "source": "body|header|cookie|status_code", "expression": "<JSONPath/Header名/Cookie名>"}，无则 []
@@ -142,6 +172,90 @@ def clear_remote_models_cache() -> None:
     """清空远程模型列表内存缓存（供测试或切换接入点后手动重置）。"""
     with _MODELS_CACHE_LOCK:
         _MODELS_CACHE.clear()
+
+
+def _prune_batch_relay_sessions(now: float) -> None:
+    expired = [
+        sid
+        for sid, (ts, _) in _BATCH_RELAY_SESSIONS.items()
+        if (now - ts) >= BATCH_RELAY_TTL_SECONDS
+    ]
+    for sid in expired:
+        _BATCH_RELAY_SESSIONS.pop(sid, None)
+    if len(_BATCH_RELAY_SESSIONS) > MAX_BATCH_RELAY_SESSIONS:
+        oldest = sorted(_BATCH_RELAY_SESSIONS.items(), key=lambda item: item[1][0])
+        for sid, _ in oldest[: len(_BATCH_RELAY_SESSIONS) - MAX_BATCH_RELAY_SESSIONS]:
+            _BATCH_RELAY_SESSIONS.pop(sid, None)
+
+
+def get_batch_relay_vars(session_id: str | None) -> dict[str, Any]:
+    """读取服务端批量接力会话中暂存的真实上下文变量（绝不经由前端或外部 LLM）。"""
+    sid = (session_id or "").strip()
+    if not sid:
+        return {}
+    now = time.monotonic()
+    with _BATCH_RELAY_LOCK:
+        _prune_batch_relay_sessions(now)
+        entry = _BATCH_RELAY_SESSIONS.get(sid)
+        if not entry:
+            return {}
+        return dict(entry[1])
+
+
+def update_batch_relay_vars(session_id: str | None, new_vars: dict[str, Any]) -> list[str]:
+    """将上游探针提取到的真实变量写入服务端 TTL 接力会话，仅返回更新成功的变量名清单。"""
+    sid = (session_id or "").strip()
+    if not sid or not new_vars:
+        return []
+    cleaned = {str(k): v for k, v in new_vars.items() if k and v is not None}
+    if not cleaned:
+        return []
+    now = time.monotonic()
+    with _BATCH_RELAY_LOCK:
+        _prune_batch_relay_sessions(now)
+        existing = _BATCH_RELAY_SESSIONS.get(sid)
+        merged = dict(existing[1]) if existing else {}
+        merged.update(cleaned)
+        _BATCH_RELAY_SESSIONS[sid] = (now, merged)
+        _prune_batch_relay_sessions(now)
+    return sorted(cleaned.keys())
+
+
+def clear_batch_relay_session(session_id: str | None = None) -> None:
+    """清理指定（或全部）批量接力内存会话。"""
+    with _BATCH_RELAY_LOCK:
+        if session_id is None:
+            _BATCH_RELAY_SESSIONS.clear()
+        else:
+            _BATCH_RELAY_SESSIONS.pop(session_id.strip(), None)
+
+
+def _auto_uniqueify_probe_body(body: Any) -> Any:
+    """对非登录类 POST 试跑请求体中的静态唯一性示例字段自动替换为内置动态函数，避免重复试跑撞 400/409。"""
+    if isinstance(body, dict):
+        result: dict[str, Any] = {}
+        for key, value in body.items():
+            key_lower = str(key).strip().lower()
+            if isinstance(value, str) and "{{" not in value:
+                if key_lower in _UNIQUE_EMAIL_KEYS or key_lower.endswith("_email"):
+                    result[key] = "{{$random_email}}"
+                elif (
+                    key_lower in _UNIQUE_PHONE_KEYS
+                    or key_lower.endswith("_phone")
+                    or key_lower.endswith("_mobile")
+                ):
+                    result[key] = "{{$random_phone}}"
+                elif key_lower in _UNIQUE_IDENT_KEYS:
+                    prefix = re.sub(r"[^a-zA-Z0-9_-]", "", value)[:12] or "probe"
+                    result[key] = f"{prefix}_{{{{$uuid_short(8)}}}}"
+                else:
+                    result[key] = value
+            else:
+                result[key] = _auto_uniqueify_probe_body(value)
+        return result
+    if isinstance(body, list):
+        return [_auto_uniqueify_probe_body(item) for item in body]
+    return body
 
 
 def _is_non_chat_model(model_id: str) -> bool:
@@ -326,7 +440,27 @@ def _build_openai_client() -> OpenAI:
     )
 
 
-def probe_endpoint_sample(
+def _auto_bind_context_probe_body(body: Any, env_vars: dict[str, Any]) -> Any:
+    """将探针请求体顶层未写 {{}} 的静态示例字段（如登录 email/password、refresh_token）自动绑定上下文真实值。"""
+    if not isinstance(body, dict) or not env_vars:
+        return body
+    result = dict(body)
+    for key, value in body.items():
+        if key not in env_vars:
+            continue
+        env_val = env_vars[key]
+        if env_val is None or env_val == "":
+            continue
+        if isinstance(value, str) and "{{" not in value:
+            result[key] = env_val
+        elif value in (0, 0.0) and (
+            str(key).lower() == "id" or str(key).lower().endswith("_id")
+        ):
+            result[key] = env_val
+    return result
+
+
+def probe_endpoint_raw_and_sample(
     base_url: str,
     endpoint_info: dict[str, Any],
     env_vars: dict[str, Any] | None = None,
@@ -338,15 +472,36 @@ def probe_endpoint_sample(
     verify_ssl: bool = True,
     default_headers: dict[str, Any] | None = None,
     client: httpx.Client | None = None,
-) -> dict[str, Any]:
-    """向测试环境发送 1 次试探请求，采样真实响应状态码、Cookie 名称与响应体结构。
+    auto_unique_fields: bool = False,
+    auto_bind_context_fields: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """向测试环境发送 1 次试探请求，同时返回 (脱敏探针摘要, 原始服务端响应字典)。
 
-    网络失败时不抛异常，返回包含 error 的摘要，交由调用方优雅降级为普通生成。
+    原始响应字典仅在服务端内部用于校验 AI 提取规则与接力真实变量，绝不透传给前端或外部 LLM。
+    网络失败或路径变量未就绪时不抛异常，返回 (ok=False 摘要, None) 供调用方优雅降级。
     """
     ctx = RuntimeContext(env_vars or {})
     method = str(endpoint_info.get("method", "GET")).upper()
     rendered_path = str(ctx.render(endpoint_info.get("path", "")))
     url = _build_url(base_url, rendered_path)
+
+    # 若路径仍含未渲染的 {{var}} 占位符（例如尚无上游提取出资源 ID），跳过无效请求避免 404/422 噪点
+    unresolved_path_vars = sorted(
+        {m.group(1) for m in VAR_PATTERN.finditer(rendered_path) if not m.group(1).startswith("$")}
+    )
+    if unresolved_path_vars:
+        return (
+            {
+                "ok": False,
+                "skipped": True,
+                "request_url": sanitize_url(url) or url,
+                "error": (
+                    f"路径占位符 {', '.join('{{' + v + '}}' for v in unresolved_path_vars)} "
+                    "尚无可用值，已跳过自动试跑"
+                ),
+            },
+            None,
+        )
 
     merged_headers: dict[str, Any] = dict(default_headers or {})
     if override_headers is not None:
@@ -360,6 +515,10 @@ def probe_endpoint_sample(
     raw_params = override_params if override_params is not None else (endpoint_info.get("params_schema") or {})
     rendered_params = ctx.render(raw_params)
     raw_body = override_body if override_body is not None else endpoint_info.get("body_schema")
+    if auto_unique_fields and override_body is None and isinstance(raw_body, (dict, list)):
+        raw_body = _auto_uniqueify_probe_body(raw_body)
+    if auto_bind_context_fields and override_body is None and isinstance(raw_body, dict):
+        raw_body = _auto_bind_context_probe_body(raw_body, env_vars or {})
     rendered_body = ctx.render(raw_body)
 
     send_json: Any = rendered_body
@@ -387,24 +546,30 @@ def probe_endpoint_sample(
                 )
     except Exception as exc:
         logger.warning("Live probe request failed for %s %s: %s", method, sanitize_url(url), exc)
-        return {
-            "ok": False,
-            "request_url": sanitize_url(url) or url,
-            "error": sanitize_text_secrets(f"{type(exc).__name__}: {exc}") or f"{type(exc).__name__}: {exc}",
-        }
+        return (
+            {
+                "ok": False,
+                "request_url": sanitize_url(url) or url,
+                "error": sanitize_text_secrets(f"{type(exc).__name__}: {exc}") or f"{type(exc).__name__}: {exc}",
+            },
+            None,
+        )
 
     elapsed_ms = int((time.perf_counter() - start) * 1000)
     set_cookie_headers = response.headers.get_list("set-cookie")
-    cookies_map = parse_cookies_from_headers(dict(response.headers), set_cookie_headers)
+    raw_headers_dict = dict(response.headers)
+    cookies_map = parse_cookies_from_headers(raw_headers_dict, set_cookie_headers)
     for ck, cv in response.cookies.items():
         cookies_map[str(ck)] = str(cv)
 
     raw_text = response.text or ""
     body_is_json = False
+    raw_body_parsed: Any = raw_text
     body_sample: Any = None
     try:
         parsed = response.json()
         body_is_json = True
+        raw_body_parsed = parsed
         # 脱敏探针响应体中的真实 token/password 值，仅保留字段结构供 AI 生成精准断言
         sanitized_parsed = sanitize_data(parsed)
         serialized = json.dumps(sanitized_parsed, ensure_ascii=False)
@@ -421,7 +586,7 @@ def probe_endpoint_sample(
         )
 
     # 只把 Cookie 名称传给大模型（不暴露真实敏感 Session 值）
-    return {
+    sample_summary = {
         "ok": True,
         "request_url": sanitize_url(url) or url,
         "status_code": response.status_code,
@@ -431,6 +596,50 @@ def probe_endpoint_sample(
         "response_body_sample": body_sample,
         "set_cookie_names": sorted(cookies_map.keys()),
     }
+    raw_response_data = {
+        "status_code": response.status_code,
+        "response_time_ms": elapsed_ms,
+        "headers": raw_headers_dict,
+        "set_cookie_headers": set_cookie_headers,
+        "cookies": cookies_map,
+        "body": raw_body_parsed,
+    }
+    return sample_summary, raw_response_data
+
+
+def probe_endpoint_sample(
+    base_url: str,
+    endpoint_info: dict[str, Any],
+    env_vars: dict[str, Any] | None = None,
+    extra_headers: dict[str, Any] | None = None,
+    override_headers: dict[str, Any] | None = None,
+    override_params: dict[str, Any] | None = None,
+    override_body: Any = None,
+    timeout: float = 8.0,
+    verify_ssl: bool = True,
+    default_headers: dict[str, Any] | None = None,
+    client: httpx.Client | None = None,
+    auto_unique_fields: bool = False,
+) -> dict[str, Any]:
+    """向测试环境发送 1 次试探请求，采样真实响应状态码、Cookie 名称与响应体结构。
+
+    网络失败时不抛异常，返回包含 error 的摘要，交由调用方优雅降级为普通生成。
+    """
+    sample_summary, _ = probe_endpoint_raw_and_sample(
+        base_url=base_url,
+        endpoint_info=endpoint_info,
+        env_vars=env_vars,
+        extra_headers=extra_headers,
+        override_headers=override_headers,
+        override_params=override_params,
+        override_body=override_body,
+        timeout=timeout,
+        verify_ssl=verify_ssl,
+        default_headers=default_headers,
+        client=client,
+        auto_unique_fields=auto_unique_fields,
+    )
+    return sample_summary
 
 
 def _build_endpoint_user_prompt(
@@ -440,6 +649,8 @@ def _build_endpoint_user_prompt(
     project_convention: str | None = None,
     available_env_vars: list[str] | None = None,
     project_path_vars: list[str] | None = None,
+    project_required_vars: list[str] | None = None,
+    existing_produced_vars: list[str] | None = None,
     live_probe_sample: dict[str, Any] | None = None,
 ) -> str:
     payload: dict[str, Any] = {"endpoint": endpoint_info}
@@ -449,6 +660,10 @@ def _build_endpoint_user_prompt(
         payload["available_env_vars"] = available_env_vars
     if project_path_vars:
         payload["project_path_vars"] = project_path_vars
+    if project_required_vars:
+        payload["project_required_vars"] = project_required_vars
+    if existing_produced_vars:
+        payload["existing_produced_vars"] = existing_produced_vars
     if live_probe_sample and live_probe_sample.get("ok"):
         payload["live_probe_sample"] = live_probe_sample
 
@@ -462,6 +677,72 @@ def _build_endpoint_user_prompt(
     return "\n\n".join(parts)
 
 
+def _verify_generated_cases_against_probe(
+    validated: AIGeneratedCaseList,
+    raw_probe_response: dict[str, Any] | None,
+) -> list[str]:
+    """用真实 2xx 探针响应静态验证 AI 生成的正向提取规则、状态码与结构存在性断言。"""
+    if not isinstance(raw_probe_response, dict):
+        return []
+    probe_status = raw_probe_response.get("status_code")
+    if not isinstance(probe_status, int) or not (200 <= probe_status < 300):
+        return []
+
+    issues: list[str] = []
+    for case in validated.cases:
+        if case.category != "functional":
+            continue
+
+        # 1. 验证每一条提取规则是否能在真实 2xx 响应中实际命中值
+        if case.extractors:
+            ext_dicts = [ext.model_dump() for ext in case.extractors]
+            extracted = extract_variables(raw_probe_response, ext_dicts)
+            for ext in case.extractors:
+                if ext.var_name not in extracted:
+                    issues.append(
+                        f"正向用例「{case.name}」的提取规则 {ext.var_name} "
+                        f"({ext.source}: {ext.expression}) 在真实 2xx 响应中未匹配到任何值"
+                    )
+
+        # 2. 验证正向用例的 status_code 断言与 jsonpath/header/cookie exists:true 断言是否契合真实响应
+        structural_rules: list[dict[str, Any]] = []
+        for rule in case.assertions:
+            rule_dict = rule.model_dump()
+            r_type = rule_dict.get("type")
+            r_op = rule_dict.get("operator")
+            r_exp = rule_dict.get("expected")
+            if isinstance(r_exp, str) and "{{" in r_exp:
+                continue
+            if r_type == "status_code":
+                structural_rules.append(rule_dict)
+            elif r_type in ("jsonpath", "header", "cookie") and r_op == "exists":
+                expected_truthy = (
+                    True
+                    if r_exp is None or (isinstance(r_exp, str) and r_exp.strip() == "")
+                    else (
+                        r_exp.strip().lower() not in {"false", "0", "no"}
+                        if isinstance(r_exp, str)
+                        else bool(r_exp)
+                    )
+                )
+                if expected_truthy:
+                    structural_rules.append(rule_dict)
+
+        if structural_rules:
+            eval_results = evaluate_assertions(raw_probe_response, structural_rules)
+            for res in eval_results:
+                if not res.get("passed"):
+                    r = res.get("rule") or {}
+                    expr = r.get("expression") or ""
+                    issues.append(
+                        f"正向用例「{case.name}」的断言 "
+                        f"{r.get('type')}({expr}) {r.get('operator')} {r.get('expected')!r} "
+                        f"在真实 2xx 响应中校验失败：{res.get('message')}"
+                    )
+
+    return issues
+
+
 def generate_test_cases(
     endpoint_info: dict[str, Any],
     count: int = 6,
@@ -469,12 +750,16 @@ def generate_test_cases(
     project_convention: str | None = None,
     available_env_vars: list[str] | None = None,
     project_path_vars: list[str] | None = None,
+    project_required_vars: list[str] | None = None,
+    existing_produced_vars: list[str] | None = None,
     live_probe_sample: dict[str, Any] | None = None,
+    raw_probe_response: dict[str, Any] | None = None,
+    extractor_warnings_out: list[str] | None = None,
     max_retries: int = 2,
     client: Any | None = None,
     model: str | None = None,
 ) -> tuple[AIGeneratedCaseList, int, str]:
-    """调用大模型生成结构化测试用例（JSON 模式 + Pydantic 强校验 + 错因回传重试）。"""
+    """调用大模型生成结构化测试用例（JSON 模式 + Pydantic 强校验 + 真实探针反查自愈 + 错因回传重试）。"""
     active_client = client if client is not None else _build_openai_client()
     model_name = model or settings.llm_model
 
@@ -489,6 +774,8 @@ def generate_test_cases(
                 project_convention=project_convention,
                 available_env_vars=available_env_vars,
                 project_path_vars=project_path_vars,
+                project_required_vars=project_required_vars,
+                existing_produced_vars=existing_produced_vars,
                 live_probe_sample=live_probe_sample,
             ),
         },
@@ -519,7 +806,6 @@ def generate_test_cases(
         try:
             parsed_json = json.loads(_strip_json_fences(raw_content))
             validated = AIGeneratedCaseList.model_validate(parsed_json)
-            return validated, attempt, model_name
         except (json.JSONDecodeError, ValidationError, ValueError) as exc:
             last_error = str(exc)
             logger.warning(
@@ -541,6 +827,36 @@ def generate_test_cases(
                         ),
                     }
                 )
+            continue
+
+        # 真实 2xx 探针反查自愈：若提取规则或结构存在性断言不匹配真实响应，把精确错因喂回 LLM 自动修正
+        probe_issues = _verify_generated_cases_against_probe(validated, raw_probe_response)
+        if probe_issues:
+            logger.warning(
+                "AI output probe verification found %s mismatch(es) on attempt %s/%s: %s",
+                len(probe_issues),
+                attempt,
+                total_attempts,
+                "; ".join(probe_issues),
+            )
+            if attempt < total_attempts:
+                messages.append({"role": "assistant", "content": raw_content})
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "你上一次生成的用例在真实 2xx 探针响应反查中未通过匹配校验，具体失败项如下：\n"
+                            + "\n".join(f"- {item}" for item in probe_issues)
+                            + "\n\n请严格对照 live_probe_sample 的真实字段嵌套层级、真实状态码和真实响应头，"
+                            "修正上述 extractors / assertions，确保全部真实命中，仅返回修复后的纯 JSON 对象。"
+                        ),
+                    }
+                )
+                continue
+            if extractor_warnings_out is not None:
+                extractor_warnings_out.extend(probe_issues)
+
+        return validated, attempt, model_name
 
     raise AIServiceError(
         f"AI 生成用例在连续 {total_attempts} 次尝试后仍未通过结构化校验，请稍后重试。最后一次错误：{last_error}"

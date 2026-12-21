@@ -16,6 +16,7 @@ from app.schemas.test_case import (
     CaseDebugRequest,
     CaseDebugResponse,
     LineageReportRead,
+    PreviewLineageRequest,
     TestCaseBatchCreate,
     TestCaseBatchDelete,
     TestCaseBatchDeleteResponse,
@@ -166,6 +167,7 @@ def _build_lineage_context(
             case_name=tc.name,
             order_index=ord_idx,
             path=endpoints_by_id[tc.endpoint_id].path if tc.endpoint_id in endpoints_by_id else "",
+            path_params=tc.path_params or {},
             headers=tc.request_headers or {},
             params=tc.request_params or {},
             body=tc.request_body if tc.request_body is not None else {},
@@ -189,6 +191,92 @@ def get_cases_lineage(
     db: Session = Depends(get_db),
 ) -> LineageReportRead:
     inputs, env_var_names, _ = _build_lineage_context(project_id, env_id, suite_id, db)
+    report = analyze_case_lineage(inputs, env_var_names=env_var_names)
+    return LineageReportRead(**report)
+
+
+@router.post(
+    "/api/projects/{project_id}/cases/preview-lineage",
+    response_model=LineageReportRead,
+    summary="对未入库的 AI 批量预览用例执行静态变量血缘预检（不写入数据库）",
+)
+def preview_cases_lineage(
+    project_id: int,
+    payload: PreviewLineageRequest,
+    db: Session = Depends(get_db),
+) -> LineageReportRead:
+    if not db.get(Project, project_id):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Project {project_id} not found",
+        )
+
+    env_var_names: set[str] = set()
+    if payload.env_id is not None:
+        env = db.get(Environment, payload.env_id)
+        if not env or env.project_id != project_id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Environment {payload.env_id} not found in project {project_id}",
+            )
+        env_var_names.update(str(k) for k in (env.variables or {}).keys())
+    else:
+        envs = list(
+            db.execute(select(Environment).where(Environment.project_id == project_id))
+            .scalars()
+            .all()
+        )
+        for env_item in envs:
+            env_var_names.update(str(k) for k in (env_item.variables or {}).keys())
+
+    if payload.include_existing_cases:
+        existing_cases = list(
+            db.execute(
+                select(TestCase).where(
+                    TestCase.project_id == project_id,
+                    TestCase.enabled.is_(True),
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for tc in existing_cases:
+            for ext in tc.extractors or []:
+                if isinstance(ext, dict) and ext.get("var_name"):
+                    env_var_names.add(str(ext["var_name"]).strip())
+
+    ep_ids = {item.endpoint_id for item in payload.cases}
+    endpoints_by_id = (
+        {
+            ep.id: ep
+            for ep in db.execute(
+                select(ApiEndpoint).where(
+                    ApiEndpoint.project_id == project_id,
+                    ApiEndpoint.id.in_(ep_ids),
+                )
+            )
+            .scalars()
+            .all()
+        }
+        if ep_ids
+        else {}
+    )
+
+    inputs = [
+        CaseLineageInput(
+            case_id=item.temp_id,
+            case_name=item.name,
+            order_index=item.order_index,
+            path=endpoints_by_id[item.endpoint_id].path if item.endpoint_id in endpoints_by_id else "",
+            path_params=item.path_params or {},
+            headers=item.request_headers or {},
+            params=item.request_params or {},
+            body=item.request_body if item.request_body is not None else {},
+            extractors=item.extractors or [],
+            assertions=item.assertions or [],
+        )
+        for item in payload.cases
+    ]
     report = analyze_case_lineage(inputs, env_var_names=env_var_names)
     return LineageReportRead(**report)
 
@@ -413,6 +501,7 @@ def debug_case_endpoint(
         name=payload.name,
         body_type=payload.body_type,
         request_headers=payload.request_headers,
+        path_params=payload.path_params,
         request_params=payload.request_params,
         request_body=payload.request_body,
         extractors=[ext.model_dump() for ext in payload.extractors],
@@ -442,6 +531,7 @@ def clone_case(case_id: int, db: Session = Depends(get_db)) -> TestCase:
         enabled=src.enabled,
         body_type=src.body_type or "json",
         request_headers=dict(src.request_headers or {}),
+        path_params=dict(src.path_params or {}),
         request_params=dict(src.request_params or {}),
         request_body=src.request_body if src.request_body is not None else {},
         extractors=list(src.extractors or []),

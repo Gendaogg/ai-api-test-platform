@@ -1,3 +1,5 @@
+from typing import Any
+
 import httpx
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response, status
 from sqlalchemy import delete, func, select
@@ -8,6 +10,7 @@ from app.core.database import get_db
 from app.core.security import SSRFBlockedError, validate_outbound_url
 from app.engine.context import VAR_PATTERN
 from app.engine.curl_parser import parse_curl_command
+from app.engine.extractor import extract_variables
 from app.models.endpoint import ApiEndpoint
 from app.models.environment import Environment
 from app.models.project import Project
@@ -37,8 +40,11 @@ from app.services.ai_service import (
     AIConfigError,
     AIServiceError,
     generate_test_cases,
+    get_batch_relay_vars,
     get_safe_ai_config,
+    probe_endpoint_raw_and_sample,
     probe_endpoint_sample,
+    update_batch_relay_vars,
 )
 from app.services.swagger_diff import compute_endpoint_diff
 from app.services.swagger_parser import (
@@ -592,10 +598,55 @@ def probe_endpoint_for_ai(
     return EndpointProbeResponse(**sample)
 
 
+_LOGIN_PATH_HINTS = ("/login", "/signin", "/sign-in", "/oauth/token", "/auth/token")
+_DESTRUCTIVE_PATH_HINTS = ("/logout", "/signout", "/sign-out", "/revoke")
+
+
+def _is_login_endpoint(path: str) -> bool:
+    lower = (path or "").strip().lower()
+    return any(hint in lower for hint in _LOGIN_PATH_HINTS)
+
+
+def _is_destructive_probe_endpoint(method: str, path: str) -> bool:
+    if (method or "").upper() == "DELETE":
+        return True
+    lower = (path or "").strip().lower()
+    return any(hint in lower for hint in _DESTRUCTIVE_PATH_HINTS)
+
+
+def _collect_vars_from_value(value: Any, found: set[str]) -> None:
+    if isinstance(value, str):
+        for match in VAR_PATTERN.finditer(value):
+            name = match.group(1)
+            if not name.startswith("$") and not name.startswith("_req_"):
+                found.add(name)
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            _collect_vars_from_value(k, found)
+            _collect_vars_from_value(v, found)
+    elif isinstance(value, list):
+        for item in value:
+            _collect_vars_from_value(item, found)
+
+
+def _collect_project_required_vars(project_endpoints: list[ApiEndpoint]) -> list[str]:
+    required: set[str] = set()
+    for ep in project_endpoints:
+        _collect_vars_from_value(ep.path or "", required)
+        _collect_vars_from_value(ep.headers_schema or {}, required)
+        _collect_vars_from_value(ep.params_schema or {}, required)
+        _collect_vars_from_value(ep.body_schema or {}, required)
+        # 刷新 Token 类接口即使文档示例未写成 {{refresh_token}}，也提示登录接口提取 refresh_token
+        if "refresh" in (ep.path or "").lower() and isinstance(ep.body_schema, dict):
+            if "refresh_token" in ep.body_schema:
+                required.add("refresh_token")
+    return sorted(required)
+
+
 @router.post(
     "/api/endpoints/{endpoint_id}/ai-generate-cases",
     response_model=AIGenerateCasesResponse,
-    summary="AI 智能生成结构化预览用例（不直接落库，供人工勾选后批量保存）",
+    summary="AI 智能生成结构化预览用例（支持白盒链式接力试跑与跨接口契约对齐，不直接落库）",
 )
 def ai_generate_cases_for_endpoint(
     endpoint_id: int,
@@ -633,7 +684,7 @@ def ai_generate_cases_for_endpoint(
         {str(k) for env_item in project_envs for k in (env_item.variables or {}).keys()}
     )
 
-    # 收集项目所有接口路径里的 {{var}} 占位符（如 oid、uid），让 AI 提取变量时自动统一命名
+    # 收集项目所有接口路径占位符与全项目下游消费变量清单，让 AI 跨接口自动统一变量契约
     project_endpoints = list(
         db.execute(
             select(ApiEndpoint).where(ApiEndpoint.project_id == endpoint.project_id)
@@ -646,11 +697,37 @@ def ai_generate_cases_for_endpoint(
             match.group(1)
             for ep in project_endpoints
             for match in VAR_PATTERN.finditer(ep.path or "")
+            if not match.group(1).startswith("$")
         }
     )
+    project_required_vars = _collect_project_required_vars(project_endpoints)
 
-    # 优先复用前端手动试跑已确认的响应样本，避免重复发请求；否则按 probe_env_id 自动试探
+    # 聚合项目已有启用用例（其他接口）+ 本批前面刚生成用例产出的变量名，强制下游复用不另起别名
+    existing_cases = list(
+        db.execute(
+            select(TestCase).where(
+                TestCase.project_id == endpoint.project_id,
+                TestCase.enabled.is_(True),
+                TestCase.endpoint_id != endpoint.id,
+            )
+        )
+        .scalars()
+        .all()
+    )
+    produced_var_set: set[str] = set()
+    for tc in existing_cases:
+        for ext in tc.extractors or []:
+            if isinstance(ext, dict) and ext.get("var_name"):
+                produced_var_set.add(str(ext["var_name"]).strip())
+    for var_name in req.extra_produced_vars or []:
+        cleaned = str(var_name or "").strip()
+        if cleaned:
+            produced_var_set.add(cleaned)
+    existing_produced_vars = sorted(produced_var_set)
+
+    # 优先复用前端手动试跑已确认的响应样本；否则按 probe_env_id + batch_session_id 执行白盒接力试跑
     probe_summary = req.probe_sample
+    raw_probe_resp: dict[str, Any] | None = None
     if probe_summary is None and req.probe_env_id is not None:
         env = db.get(Environment, req.probe_env_id)
         if not env or env.project_id != endpoint.project_id:
@@ -658,13 +735,50 @@ def ai_generate_cases_for_endpoint(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Environment {req.probe_env_id} does not belong to project {endpoint.project_id}",
             )
-        probe_summary = probe_endpoint_sample(
-            base_url=env.base_url,
-            endpoint_info=endpoint_info,
-            env_vars=env.variables or {},
-            extra_headers=req.probe_headers or None,
-        )
+        try:
+            validate_outbound_url(
+                env.base_url,
+                block_cloud_metadata=settings.ssrf_block_cloud_metadata,
+                block_private_ips=settings.ssrf_block_private_ips,
+                allowed_hosts=settings.ssrf_allowed_hosts,
+            )
+        except SSRFBlockedError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"SSRF 安全拦截：{exc}",
+            ) from exc
 
+        if (
+            req.auto_probe
+            and req.skip_destructive_probe
+            and _is_destructive_probe_endpoint(endpoint.method, endpoint.path)
+        ):
+            probe_summary = {
+                "ok": False,
+                "skipped": True,
+                "request_url": endpoint.path,
+                "error": "已按安全策略跳过 DELETE / 登出类接口的自动试跑",
+            }
+        else:
+            merged_probe_vars = dict(env.variables or {})
+            if req.batch_session_id:
+                merged_probe_vars.update(get_batch_relay_vars(req.batch_session_id))
+            is_non_login_post = (
+                endpoint.method.upper() == "POST" and not _is_login_endpoint(endpoint.path)
+            )
+            probe_summary, raw_probe_resp = probe_endpoint_raw_and_sample(
+                base_url=env.base_url,
+                endpoint_info=endpoint_info,
+                env_vars=merged_probe_vars,
+                extra_headers=req.probe_headers or None,
+                timeout=float(env.timeout_seconds or 10.0),
+                verify_ssl=bool(env.verify_ssl),
+                default_headers=env.default_headers or {},
+                auto_unique_fields=is_non_login_post,
+                auto_bind_context_fields=True,
+            )
+
+    extractor_warnings: list[str] = []
     try:
         validated_list, attempts, model_name = generate_test_cases(
             endpoint_info=endpoint_info,
@@ -673,7 +787,11 @@ def ai_generate_cases_for_endpoint(
             project_convention=project_convention or None,
             available_env_vars=available_env_vars or None,
             project_path_vars=project_path_vars or None,
+            project_required_vars=project_required_vars or None,
+            existing_produced_vars=existing_produced_vars or None,
             live_probe_sample=probe_summary,
+            raw_probe_response=raw_probe_resp,
+            extractor_warnings_out=extractor_warnings,
             model=req.model.strip() if req.model else None,
         )
     except AIConfigError as exc:
@@ -681,7 +799,30 @@ def ai_generate_cases_for_endpoint(
     except AIServiceError as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
 
-    # 仅组装预览对象（附带 project_id / endpoint_id / is_ai_generated=True），严禁直接入库
+    # 若启用了批量白盒接力会话且探针拿到 2xx，用正向用例提取规则将真实变量写入服务端内存会话供下游接口接力
+    extracted_relay_var_names: list[str] = []
+    if (
+        req.batch_session_id
+        and isinstance(raw_probe_resp, dict)
+        and isinstance(raw_probe_resp.get("status_code"), int)
+        and 200 <= raw_probe_resp["status_code"] < 300
+    ):
+        relay_vars: dict[str, Any] = {}
+        for item in validated_list.cases:
+            if item.category != "functional" or not item.extractors:
+                continue
+            extracted = extract_variables(
+                raw_probe_resp,
+                [ext.model_dump() for ext in item.extractors],
+            )
+            relay_vars.update(extracted)
+        if relay_vars:
+            extracted_relay_var_names = update_batch_relay_vars(
+                req.batch_session_id,
+                relay_vars,
+            )
+
+    # 仅组装预览对象（附带 project_id / endpoint_id / path_params / is_ai_generated=True），严禁直接入库
     preview_cases = [
         TestCaseCreate(
             project_id=endpoint.project_id,
@@ -690,6 +831,7 @@ def ai_generate_cases_for_endpoint(
             category=item.category,
             order_index=item.order_index,
             request_headers=item.request_headers,
+            path_params=item.path_params,
             request_params=item.request_params,
             request_body=item.request_body,
             extractors=item.extractors,
@@ -705,5 +847,8 @@ def ai_generate_cases_for_endpoint(
         model=model_name,
         attempts=attempts,
         probe_summary=probe_summary,
+        batch_session_id=req.batch_session_id,
+        extracted_relay_var_names=extracted_relay_var_names,
+        extractor_warnings=extractor_warnings,
         cases=preview_cases,
     )
