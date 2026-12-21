@@ -1,6 +1,6 @@
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 CaseCategory = Literal["functional", "boundary", "security"]
 BodyType = Literal["json", "form", "multipart", "raw"]
@@ -88,6 +88,7 @@ class TestCaseCreate(BaseModel):
     enabled: bool = True
     body_type: BodyType = "json"
     request_headers: dict[str, Any] = Field(default_factory=dict)
+    path_params: dict[str, Any] = Field(default_factory=dict)
     request_params: dict[str, Any] = Field(default_factory=dict)
     request_body: Any = Field(default_factory=dict)
     extractors: list[ExtractorRule] = Field(default_factory=list)
@@ -115,6 +116,7 @@ class TestCaseUpdate(BaseModel):
     enabled: bool | None = None
     body_type: BodyType | None = None
     request_headers: dict[str, Any] | None = None
+    path_params: dict[str, Any] | None = None
     request_params: dict[str, Any] | None = None
     request_body: Any = None
     extractors: list[ExtractorRule] | None = None
@@ -134,11 +136,17 @@ class TestCaseRead(BaseModel):
     enabled: bool = True
     body_type: str = "json"
     request_headers: dict[str, Any]
+    path_params: dict[str, Any] = Field(default_factory=dict)
     request_params: dict[str, Any]
     request_body: Any
     extractors: list[dict[str, Any]]
     assertions: list[dict[str, Any]]
     is_ai_generated: bool
+
+    @field_validator("path_params", mode="before")
+    @classmethod
+    def coerce_path_params(cls, value: Any) -> dict[str, Any]:
+        return dict(value) if isinstance(value, dict) else {}
 
 
 class CaseDebugRequest(BaseModel):
@@ -150,6 +158,7 @@ class CaseDebugRequest(BaseModel):
     name: str = Field(default="临时调试用例", min_length=1, max_length=150)
     body_type: BodyType = "json"
     request_headers: dict[str, Any] = Field(default_factory=dict)
+    path_params: dict[str, Any] = Field(default_factory=dict)
     request_params: dict[str, Any] = Field(default_factory=dict)
     request_body: Any = Field(default_factory=dict)
     extractors: list[ExtractorRule] = Field(default_factory=list)
@@ -238,3 +247,27 @@ class ApplyTopologicalOrderResponse(BaseModel):
     updated_count: int
     has_cycle: bool
     suggested_order: list[TopologicalOrderItem]
+
+
+class PreviewLineageCaseItem(BaseModel):
+    """批量生成保存前用于预览态血缘体检的临时用例结构。"""
+
+    temp_id: int = Field(..., description="前端临时唯一编号")
+    endpoint_id: int
+    name: str
+    order_index: int = 0
+    request_headers: dict[str, Any] = Field(default_factory=dict)
+    path_params: dict[str, Any] = Field(default_factory=dict)
+    request_params: dict[str, Any] = Field(default_factory=dict)
+    request_body: Any = Field(default_factory=dict)
+    extractors: list[dict[str, Any]] = Field(default_factory=list)
+    assertions: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class PreviewLineageRequest(BaseModel):
+    env_id: int | None = Field(default=None, description="可选指定环境 ID，默认聚合项目环境变量")
+    include_existing_cases: bool = Field(
+        default=True,
+        description="是否把项目已有启用用例的产出变量一并纳入血缘上下文",
+    )
+    cases: list[PreviewLineageCaseItem] = Field(default_factory=list)

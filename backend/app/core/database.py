@@ -117,3 +117,10 @@ def ensure_schema_updates(bind_engine: Engine = engine) -> None:
         "body_type VARCHAR(20) NOT NULL DEFAULT 'json'",
         "body_type VARCHAR(20) NOT NULL DEFAULT 'json'",
     )
+    _add_column_if_missing(
+        "test_cases",
+        "path_params",
+        "path_params JSON NOT NULL DEFAULT '{}'",
+        "path_params JSON NULL",
+        "UPDATE test_cases SET path_params = '{}' WHERE path_params IS NULL",
+    )

@@ -19,12 +19,13 @@ class AIGeneratedCase(BaseModel):
     category: CaseCategory
     order_index: int = Field(default=0, ge=0)
     request_headers: dict[str, Any] = Field(default_factory=dict)
+    path_params: dict[str, Any] = Field(default_factory=dict)
     request_params: dict[str, Any] = Field(default_factory=dict)
     request_body: Any = Field(default_factory=dict)
     extractors: list[ExtractorRule] = Field(default_factory=list)
     assertions: list[AssertionRule] = Field(..., min_length=1)
 
-    @field_validator("request_headers", "request_params", "request_body", mode="before")
+    @field_validator("request_headers", "path_params", "request_params", "request_body", mode="before")
     @classmethod
     def coerce_none_to_dict(cls, value: Any) -> Any:
         return {} if value is None else value
@@ -106,6 +107,23 @@ class AIGenerateCasesRequest(BaseModel):
         default=None,
         description="可选：前端手动试跑已确认的真实响应样本（传入后不再重复发请求）",
     )
+    extra_produced_vars: list[str] = Field(
+        default_factory=list,
+        description="可选：本批前面刚生成的未入库用例已产出的变量名列表（跨接口契约对齐）",
+    )
+    batch_session_id: str | None = Field(
+        default=None,
+        max_length=64,
+        description="可选：批量白盒接力会话 ID（真实提取变量仅驻留服务端内存，不经过前端与大模型）",
+    )
+    auto_probe: bool = Field(
+        default=False,
+        description="是否启用白盒链式接力试跑（结合 probe_env_id 与 batch_session_id 自动采样并回填提取变量）",
+    )
+    skip_destructive_probe: bool = Field(
+        default=True,
+        description="白盒接力试跑时默认跳过 DELETE / logout 类接口，防止误删存量数据或注销会话",
+    )
 
 
 class AIGenerateCasesResponse(BaseModel):
@@ -116,6 +134,9 @@ class AIGenerateCasesResponse(BaseModel):
     model: str
     attempts: int
     probe_summary: dict[str, Any] | None = None
+    batch_session_id: str | None = None
+    extracted_relay_var_names: list[str] = Field(default_factory=list)
+    extractor_warnings: list[str] = Field(default_factory=list)
     cases: list[TestCaseCreate]
 
 

@@ -29,6 +29,9 @@ class TestCase(Base):
     request_headers: Mapped[dict[str, Any]] = mapped_column(
         JSON, default=dict, nullable=False
     )
+    path_params: Mapped[dict[str, Any]] = mapped_column(
+        JSON, default=dict, nullable=False
+    )
     request_params: Mapped[dict[str, Any]] = mapped_column(
         JSON, default=dict, nullable=False
     )
