@@ -70,6 +70,8 @@ _SENSITIVE_WORD_PAIRS: dict[tuple[str, str], str] = {
 }
 
 _AUTH_SCHEME_RE = re.compile(r"^\s*(Bearer|Basic|Digest|Token)(?:\s+(.*))?$", flags=re.IGNORECASE)
+# 未渲染的模板占位符（如 {{token}} / {{$random_email}}）并非真实凭据，原样保留以便在报告中一眼暴露断链
+_UNRENDERED_PLACEHOLDER_RE = re.compile(r"^\{\{\s*[a-zA-Z0-9_$][^}]*\}\}$")
 
 # 截断 JSON 或纯文本兜底正则（仅在无法 json.loads 时触发）
 _INLINE_JSON_SECRET_RE = re.compile(
@@ -121,12 +123,22 @@ def classify_sensitive_key(key: str) -> str | None:
 
 
 def mask_secret_value(value: Any, mode: str = "token") -> Any:
-    """对单个敏感值打码：None 和空字符串保持原样，避免掩盖缺失/空值缺陷。"""
+    """对单个敏感值打码：None、空串与未渲染的 {{var}} 占位符保持原样，避免掩盖缺失/断链缺陷。"""
     if value is None:
         return None
     if isinstance(value, str):
         if value == "":
             return ""
+        stripped = value.strip()
+        if _UNRENDERED_PLACEHOLDER_RE.fullmatch(stripped):
+            return value
+        auth_match = _AUTH_SCHEME_RE.match(value)
+        if auth_match:
+            scheme, cred = auth_match.group(1), (auth_match.group(2) or "").strip()
+            if not cred:
+                return value
+            cred_mode = "full" if scheme.lower() == "basic" else mode
+            return f"{scheme} {mask_secret_value(cred, mode=cred_mode)}"
         if mode == "full" or len(value) < MIN_PARTIAL_MASK_LEN:
             return MASK_FULL
         return f"{value[:4]}****{value[-4:]}"
@@ -156,7 +168,13 @@ def _mask_cookie_header(value: str, is_set_cookie: bool = False) -> str:
             continue
         if "=" in part:
             ck_name, ck_val = part.split("=", 1)
-            masked_val = MASK_FULL if ck_val.strip() else ""
+            stripped_val = ck_val.strip()
+            if not stripped_val:
+                masked_val = ""
+            elif _UNRENDERED_PLACEHOLDER_RE.fullmatch(stripped_val):
+                masked_val = stripped_val
+            else:
+                masked_val = MASK_FULL
             masked_parts.append(f"{ck_name.strip()}={masked_val}")
         else:
             masked_parts.append(part)
@@ -260,6 +278,8 @@ def sanitize_request_snapshot(snapshot: dict[str, Any] | None) -> dict[str, Any]
     }
     if "body_type" in snapshot:
         result["body_type"] = snapshot.get("body_type")
+    if "path_params" in snapshot and snapshot.get("path_params"):
+        result["path_params"] = sanitize_data(snapshot.get("path_params"))
     return result
 
 

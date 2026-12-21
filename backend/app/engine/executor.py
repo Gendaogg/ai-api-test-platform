@@ -33,6 +33,7 @@ class CaseSpec:
     method: str
     path: str
     headers: dict[str, Any] = field(default_factory=dict)
+    path_params: dict[str, Any] = field(default_factory=dict)
     params: dict[str, Any] = field(default_factory=dict)
     body: Any = field(default_factory=dict)
     body_type: str = "json"
@@ -235,8 +236,20 @@ class CaseExecutor:
         if body_type not in SUPPORTED_BODY_TYPES:
             body_type = "json"
 
-        # 1. 使用当前上下文渲染路径、环境默认头+用例头、Query 参数与请求体
-        rendered_path = str(self.context.render(case.path))
+        # 1. 使用当前上下文渲染路径参数（单用例局部覆盖，不污染全局上下文）、路径、请求头、Query 参数与请求体
+        rendered_path_params = (
+            self.context.render(case.path_params)
+            if isinstance(case.path_params, dict) and case.path_params
+            else {}
+        )
+        if rendered_path_params:
+            path_ctx = RuntimeContext(
+                {**self.context.env_vars, **self.context.runtime_vars, **rendered_path_params}
+            )
+            rendered_path = str(path_ctx.render(case.path))
+        else:
+            rendered_path = str(self.context.render(case.path))
+
         url = _build_url(self.base_url, rendered_path)
         merged_headers = _merge_headers(
             self.context.render(self.default_headers) if self.default_headers else {},
@@ -252,7 +265,7 @@ class CaseExecutor:
             rendered_headers=merged_headers,
         )
 
-        request_snapshot = {
+        request_snapshot: dict[str, Any] = {
             "method": method,
             "url": url,
             "headers": effective_headers,
@@ -260,6 +273,8 @@ class CaseExecutor:
             "body_type": body_type,
             "body": snapshot_body,
         }
+        if rendered_path_params:
+            request_snapshot["path_params"] = rendered_path_params
 
         # 2. 发送 HTTP 请求并精确计时
         start = time.perf_counter()
@@ -314,8 +329,19 @@ class CaseExecutor:
         if extracted_vars:
             self.context.update(extracted_vars)
 
-        # 5. 执行多维度断言（先渲染断言中的 {{var}} 动态期望值）并汇总状态
-        rendered_assertions = self.context.render(case.assertions or [])
+        # 5. 执行多维度断言（支持 {{var}} 及本步请求标量回显 {{_req_<field>}}，不污染共享上下文）
+        assertion_ctx = RuntimeContext({**self.context.env_vars, **self.context.runtime_vars})
+        if isinstance(rendered_body, dict):
+            for bk, bv in rendered_body.items():
+                key_s = str(bk)
+                if key_s.isidentifier() and isinstance(bv, (str, int, float, bool)):
+                    assertion_ctx.set(f"_req_{key_s}", bv)
+        if isinstance(rendered_path_params, dict):
+            for pk, pv in rendered_path_params.items():
+                key_s = str(pk)
+                if key_s.isidentifier() and isinstance(pv, (str, int, float, bool)):
+                    assertion_ctx.set(f"_req_{key_s}", pv)
+        rendered_assertions = assertion_ctx.render(case.assertions or [])
         assertion_results = evaluate_assertions(response_data, rendered_assertions)
         status = "passed" if all_assertions_passed(assertion_results) else "failed"
 

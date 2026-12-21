@@ -19,6 +19,7 @@ class CaseLineageInput:
     order_index: int
     path: str = ""
     headers: dict[str, Any] = field(default_factory=dict)
+    path_params: dict[str, Any] = field(default_factory=dict)
     params: dict[str, Any] = field(default_factory=dict)
     body: Any = field(default_factory=dict)
     extractors: list[dict[str, Any]] = field(default_factory=list)
@@ -72,6 +73,41 @@ def _collect_consumed_vars(
             _collect_consumed_vars(item, known_var_pool, out)
 
 
+def _collect_case_consumed_vars(
+    case_item: CaseLineageInput,
+    known_var_pool: set[str],
+) -> list[str]:
+    """收集单条用例真正需要外部提供的变量（排除本地 path_params 覆盖及本步 _req_* 回显变量）。"""
+    consumed: list[str] = []
+    local_path_keys = (
+        {str(k).strip() for k in case_item.path_params.keys() if str(k).strip()}
+        if isinstance(case_item.path_params, dict)
+        else set()
+    )
+
+    if isinstance(case_item.path_params, dict) and case_item.path_params:
+        _collect_consumed_vars(case_item.path_params, known_var_pool, consumed)
+
+    path_vars: list[str] = []
+    _collect_consumed_vars(case_item.path, known_var_pool, path_vars)
+    for var in path_vars:
+        if var not in local_path_keys and var not in consumed:
+            consumed.append(var)
+
+    _collect_consumed_vars(case_item.headers, known_var_pool, consumed)
+    _collect_consumed_vars(case_item.params, known_var_pool, consumed)
+    _collect_consumed_vars(case_item.body, known_var_pool, consumed)
+
+    assertion_vars: list[str] = []
+    for rule in case_item.assertions or []:
+        if isinstance(rule, dict):
+            _collect_consumed_vars(rule.get("expected"), known_var_pool, assertion_vars)
+    for var in assertion_vars:
+        if not var.startswith("_req_") and var not in consumed:
+            consumed.append(var)
+    return consumed
+
+
 def extract_case_produced_vars(extractors: list[dict[str, Any]] | None) -> list[str]:
     """提取单条用例声明产出的变量名列表（去重保序）。"""
     produced: list[str] = []
@@ -106,16 +142,7 @@ def analyze_case_lineage(
     # 提取每条用例消费的变量
     consumed_by_case: dict[int, list[str]] = {}
     for c in ordered_cases:
-        consumed: list[str] = []
-        _collect_consumed_vars(c.path, known_var_pool, consumed)
-        _collect_consumed_vars(c.headers, known_var_pool, consumed)
-        _collect_consumed_vars(c.params, known_var_pool, consumed)
-        _collect_consumed_vars(c.body, known_var_pool, consumed)
-        # 断言的 expected 也会在执行期被 context.render 渲染，同样纳入消费扫描
-        for rule in c.assertions or []:
-            if isinstance(rule, dict):
-                _collect_consumed_vars(rule.get("expected"), known_var_pool, consumed)
-        consumed_by_case[c.case_id] = consumed
+        consumed_by_case[c.case_id] = _collect_case_consumed_vars(c, known_var_pool)
 
     # 1. 按当前顺序模拟变量可用性，收集依赖边与断链/乱序告警
     nodes: list[dict[str, Any]] = []
@@ -316,15 +343,7 @@ def resolve_upstream_dependency_chain(
     known_var_pool = env_vars | set(producers_by_var.keys())
 
     def _consumed_of(case_item: CaseLineageInput) -> list[str]:
-        consumed: list[str] = []
-        _collect_consumed_vars(case_item.path, known_var_pool, consumed)
-        _collect_consumed_vars(case_item.headers, known_var_pool, consumed)
-        _collect_consumed_vars(case_item.params, known_var_pool, consumed)
-        _collect_consumed_vars(case_item.body, known_var_pool, consumed)
-        for rule in case_item.assertions or []:
-            if isinstance(rule, dict):
-                _collect_consumed_vars(rule.get("expected"), known_var_pool, consumed)
-        return consumed
+        return _collect_case_consumed_vars(case_item, known_var_pool)
 
     visited: set[int] = {target_case.case_id}
     in_stack: set[int] = {target_case.case_id}
