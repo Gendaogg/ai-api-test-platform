@@ -18,6 +18,10 @@ class WebhookTriggerRequest(BaseModel):
         default=None,
         description="可选指定环境 ID；不传时默认使用该项目下第一个环境",
     )
+    suite_ids: list[int] | None = Field(
+        default=None,
+        description="可选指定测试套件 ID 列表（如冒烟套件）；不传或为空时默认触发项目全量回归",
+    )
 
 
 class TaskTriggerResponse(BaseModel):

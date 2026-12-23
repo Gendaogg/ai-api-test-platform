@@ -289,6 +289,7 @@ def create_suites_execution_task(
     project_id: int,
     env_id: int,
     suite_ids: list[int],
+    trigger_source: str = "suite",
 ) -> tuple[ExecutionTask, list[int]]:
     """校验套件并创建套件并发执行任务（pending），返回 (task, 有序去重 suite_ids)。"""
     if not db.get(Project, project_id):
@@ -357,7 +358,7 @@ def create_suites_execution_task(
         project_id=project_id,
         env_id=env_id,
         status="pending",
-        trigger_source="suite",
+        trigger_source=trigger_source,
         total_count=len(links),
     )
     db.add(task)

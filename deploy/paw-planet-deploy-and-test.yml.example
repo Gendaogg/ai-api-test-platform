@@ -1,0 +1,137 @@
+# 复制本文件到被测业务仓库：paw-planet/.github/workflows/deploy-and-test.yml
+# 并在 paw-planet 仓库 Settings -> Secrets and variables -> Actions 中配置所需 Secrets：
+#
+#   DEPLOY_HOST         云服务器公网 IP 或域名
+#   DEPLOY_USER         SSH 登录用户名（如 root 或 ubuntu）
+#   DEPLOY_SSH_KEY      SSH 私钥（对应服务器上 ~/.ssh/authorized_keys）
+#   DEPLOY_PORT         可选，SSH 端口（默认 22）
+#   DEPLOY_DIR          paw-planet 在服务器上的目录（如 /opt/paw-planet）
+#
+#   TEST_PLATFORM_URL   测试平台公网地址（如 https://test.yourdomain.com）
+#   TEST_PROJECT_ID     测试平台里 paw-planet 对应的项目 ID（如 2）
+#   TEST_ENV_ID         可选，测试平台里对应的环境 ID（不设默认第一个环境）
+#   TEST_SUITE_IDS      可选，逗号分隔的冒烟/回归套件 ID（如 1；不设默认项目全量回归）
+#   WEBHOOK_TOKEN       测试平台 .env 中配置的 WEBHOOK_TOKEN
+#   TARGET_HEALTH_URL   paw-planet 公网健康检查接口（如 https://paw.yourdomain.com/health）
+
+name: Deploy Paw Planet & Run API Regression
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  deploy-and-verify:
+    name: Deploy to Server & API Quality Gate
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Deploy paw-planet via SSH
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          key: ${{ secrets.DEPLOY_SSH_KEY }}
+          port: ${{ secrets.DEPLOY_PORT || 22 }}
+          script: |
+            set -e
+            cd "${{ secrets.DEPLOY_DIR }}"
+            git fetch origin main
+            git reset --hard origin/main
+            docker compose up -d --build
+            docker compose ps
+
+      - name: Wait for health, trigger API regression & enforce quality gate
+        id: quality-gate
+        env:
+          TEST_PLATFORM_URL: ${{ secrets.TEST_PLATFORM_URL }}
+          TEST_PROJECT_ID: ${{ secrets.TEST_PROJECT_ID }}
+          TEST_ENV_ID: ${{ secrets.TEST_ENV_ID }}
+          TEST_SUITE_IDS: ${{ secrets.TEST_SUITE_IDS }}
+          WEBHOOK_TOKEN: ${{ secrets.WEBHOOK_TOKEN }}
+          TARGET_HEALTH_URL: ${{ secrets.TARGET_HEALTH_URL }}
+          JUNIT_OUTPUT_PATH: junit-report.xml
+        run: |
+          set -euo pipefail
+          BASE_URL="${TEST_PLATFORM_URL%/}"
+
+          # 1. 等待 paw-planet 启动就绪
+          if [ -n "${TARGET_HEALTH_URL:-}" ]; then
+            echo "Waiting for ${TARGET_HEALTH_URL}..."
+            ready=0
+            for i in $(seq 1 30); do
+              if curl -fsS --max-time 5 "${TARGET_HEALTH_URL}" >/dev/null 2>&1; then
+                echo "paw-planet is healthy (attempt ${i})."
+                ready=1
+                break
+              fi
+              sleep 2
+            done
+            [ "${ready}" -eq 1 ] || { echo "paw-planet health check failed!"; exit 1; }
+          fi
+
+          # 2. 触发测试平台 Webhook
+          PAYLOAD="$(python3 - <<'PY'
+          import json, os
+          body = {}
+          if os.environ.get("TEST_ENV_ID", "").strip():
+              body["env_id"] = int(os.environ["TEST_ENV_ID"].strip())
+          if os.environ.get("TEST_SUITE_IDS", "").strip():
+              body["suite_ids"] = [int(x.strip()) for x in os.environ["TEST_SUITE_IDS"].split(",") if x.strip()]
+          print(json.dumps(body))
+          PY
+          )"
+
+          RESP="$(curl --fail-with-body -sS -X POST "${BASE_URL}/api/webhook/trigger/${TEST_PROJECT_ID}" \
+            -H "X-Webhook-Token: ${WEBHOOK_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "${PAYLOAD}")"
+          echo "Trigger response: ${RESP}"
+          TASK_ID="$(printf '%s' "${RESP}" | python3 -c "import json,sys; print(json.load(sys.stdin)['task_id'])")"
+
+          # 3. 轮询直到任务结束（最长 300s）
+          DEADLINE=$(( $(date +%s) + 300 ))
+          while true; do
+            TASK_JSON="$(curl --fail-with-body -sS "${BASE_URL}/api/webhook/tasks/${TASK_ID}" \
+              -H "X-Webhook-Token: ${WEBHOOK_TOKEN}")"
+            read -r STATUS TOTAL PASSED FAILED DURATION <<< "$(printf '%s' "${TASK_JSON}" | python3 -c "
+          import json, sys
+          d = json.load(sys.stdin)
+          print(d.get('status',''), d.get('total_count',0), d.get('passed_count',0), d.get('failed_count',0), d.get('duration_ms',0))
+          ")"
+            echo "Task #${TASK_ID}: status=${STATUS}, passed=${PASSED}/${TOTAL}, failed=${FAILED}, duration=${DURATION}ms"
+            if [ "${STATUS}" = "completed" ] || [ "${STATUS}" = "failed" ]; then
+              break
+            fi
+            [ "$(date +%s)" -lt "${DEADLINE}" ] || { echo "Polling timed out!"; exit 1; }
+            sleep 3
+          done
+
+          # 4. 下载 JUnit XML 报告
+          curl --fail-with-body -sS "${BASE_URL}/api/webhook/tasks/${TASK_ID}/junit.xml" \
+            -H "X-Webhook-Token: ${WEBHOOK_TOKEN}" \
+            -o "${JUNIT_OUTPUT_PATH}"
+
+          # 5. 写入 GitHub Actions Job Summary
+          {
+            echo "### API Regression Quality Gate (Task #${TASK_ID})"
+            echo "- **Status**: \`${STATUS}\`"
+            echo "- **Passed / Total**: \`${PASSED} / ${TOTAL}\`"
+            echo "- **Failed**: \`${FAILED}\`"
+            echo "- **Duration**: \`${DURATION} ms\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # 6. 质量门禁判定
+          if [ "${STATUS}" != "completed" ] || [ "${FAILED}" -gt 0 ]; then
+            echo "::error::API regression failed (${FAILED} failed case(s) in Task #${TASK_ID})."
+            exit 1
+          fi
+
+      - name: Publish JUnit Test Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: api-regression-junit-report
+          path: junit-report.xml
+          if-no-files-found: ignore
