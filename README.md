@@ -6,7 +6,7 @@
 
 ## 核心特性
 
-- **纯 Python 可测执行引擎（`backend/app/engine/`）**：与 FastAPI / SQLAlchemy 彻底解耦（含架构红线自动守卫单测），配备 **93 条 `pytest` 单元测试**（零警告，含 `httpx.MockTransport` 零网络链式/多协议/并发单测）：
+- **纯 Python 可测执行引擎（`backend/app/engine/`）**：与 FastAPI / SQLAlchemy 彻底解耦（含架构红线自动守卫单测），配备 **95 条 `pytest` 单元测试**（零警告，含 `httpx.MockTransport` 零网络链式/多协议/并发与 Webhook 门禁单测）：
   - **两层变量上下文、13 个内置动态函数与请求回显变量**：支持 `runtime_vars > suite_vars > env_vars` 优先级、纯占位符保留原数据类型（`int`/`bool`/`list`/`dict`）、断言动态期望值渲染，以及零 `eval` 白名单动态函数（`{{$random_email}}`、`{{$uuid_short}}`、`{{$timestamp}}`、`{{$random_int}}`、`{{$hmac_sha256(secret, msg)}}` 等）；执行单条用例断言时自动瞬态注入 `{{_req_<field>}}` 请求回显变量（不污染共享上下文），同时支持用例级 `path_params` 局部覆写路径占位符（边界/越权用例传 `{"id": 99999999}` 不影响上游真实变量），彻底解决注册/创建接口重复回归 409 冲突与动态值回显断言难题。
   - **多协议请求体与环境级执行控制**：完整支持 `json`（JSON 对象 `{}` 与顶层数组 `[]`）、`form`（`application/x-www-form-urlencoded`）、`multipart`（字段与文件上传，自动生成 boundary）及 `raw`（纯文本/XML）四类请求体；支持环境级 `default_headers`（单用例大小写不敏感覆盖）、自定义超时（1~120s）与 `verify_ssl` 开关（适配内网自签名 HTTPS）。
   - **多源变量提取器**：支持 `body`（JSONPath）、`header`（大小写不敏感）、`cookie`（直接解析 `Set-Cookie`，解决局域网明文 HTTP 下带 `Secure` 标记的 Cookie 鉴权难题）与 `status_code`。
@@ -22,7 +22,7 @@
   - **4 层 RESTful 白盒链式批量生成与入库前血缘预检**：自动注入项目级 AI 规范、`available_env_vars`（仅键名）、`project_path_vars`、`project_required_vars` 与 `existing_produced_vars`；批量抽屉按 **`T0 鉴权` → `T1 创建/列表` → `T2 详改/刷新` → `T3 清理`** 分层推进，依托服务端 15 分钟 TTL 内存接力会话隔离流转真实 Token/ID（绝不外泄给前端与外部 LLM），非登录 `POST` 自动随机化唯一字段、默认跳过 `DELETE`/登出破坏性试跑，生成完毕自动执行入库前血缘体检并展示断链横幅。
   - **单用例诊断 + 任务级失败聚类总结 + 防骗绿 AI 自愈 Patch**：支持失败日志确定性聚类（自动识别登录失败引发的 401 级联失败）并缓存任务级 AI 总结；AI 自愈补丁内置 Pydantic 硬护栏（严禁把断言改成 `status_code eq 5xx` 掩盖后端 Bug），支持人工确认后**一键应用补丁并立即重跑失败用例**。
 - **平台治理、完整排障闭环、定时巡检与安全底座**：
-  - **异步调度、启动自愈与定时巡检**：`BackgroundTasks` 内部独立 `SessionLocal()` 严守会话隔离；服务重启自动恢复僵尸任务；内置轻量 **APScheduler 定时巡检**（支持 5 段 Cron，最近状态一键直达报告）与 **飞书/钉钉/通用 Webhook 告警推送**；提供带 `X-Webhook-Token` 常量时间鉴权的 CI 回归入口与标准 **JUnit XML 导出接口**。
+  - **异步调度、启动自愈、定时巡检与 CI/CD 质量门禁闭环**：`BackgroundTasks` 内部独立 `SessionLocal()` 严守会话隔离；服务重启自动恢复僵尸任务；内置轻量 **APScheduler 定时巡检**（支持 5 段 Cron，最近状态一键直达报告）与 **飞书/钉钉/通用 Webhook 告警推送**；提供全套基于 `X-Webhook-Token` 常量时间鉴权的 CI/CD 门禁接口（支持指定 `suite_ids` 冒烟/全量触发 `POST /api/webhook/trigger/{project_id}`、轻量状态轮询 `GET /api/webhook/tasks/{task_id}` 与标准 JUnit XML 导出 `GET /api/webhook/tasks/{task_id}/junit.xml`），即使全站开启 JWT 鉴权也能与外部被测业务仓库无缝实现「自动部署 → 健康检查 → 回归门禁 → 报告归档」闭环。
   - **质量效能大盘与研发协同闭环**：6 大 B 端工作台（Vue 3 + Element Plus），内置接口覆盖率/通过率趋势/慢接口 P95 排行大盘（未覆盖接口一键下钻 AI 生成）、历史报告 Diff 对比、报告页**一键重跑全部 / 仅重跑失败 / 删除报告 / 跳回编辑原用例 / 复制多协议脱敏 `cURL`**，以及用例一键克隆、启停开关、`Path Params` 编辑、JSON 格式化、环境复制与强类型变量配置。
   - **安全治理与数据库迁移**：内置纯标准库 PBKDF2 + HS256 **JWT 登录、三级 RBAC 与前端只读态感知**（`admin`/`qa`/`viewer` 只读访客自动锁定写按钮并展示只读横幅）、**`ALLOW_PUBLIC_REGISTER` 公网注册开关**、AI 接口滑动窗口限流、全出站 **SSRF 防护**（强拦 AWS/GCP/阿里云元数据地址）以及 **Alembic 数据库迁移（已演进至 `0003_case_path_params`）**（支持 SQLite 批处理与 MySQL 8.0，并自带启动幂等补列兼容旧库）。
 - **一键初始化内置演示空间与低配云端部署**：
@@ -37,7 +37,7 @@ flowchart LR
     User["浏览器 / CI 流水线"] --> Nginx["Nginx 反向代理 (:80)<br/>静态托管 + /api/ 120s 超时代理"]
     Nginx --> Vue["Vue 3 + Element Plus<br/>6 大工作台（大盘/项目脱敏/接口cURL&Diff/同步试跑&血缘/报告重跑/巡检）"]
     Nginx --> MW["FastAPI 安全中间件 (:8000)<br/>JWT/RBAC + 注册开关 + AI 限流 + SSRF 校验"]
-    MW --> API["FastAPI 路由层 (70 接口)<br/>CRUD / 多格式&cURL导入 / 血缘预检 / 同步调试 / 报告重跑 / 套件 / 演示初始化 / JUnit / Webhook"]
+    MW --> API["FastAPI 路由层 (72 接口)<br/>CRUD / 多格式&cURL导入 / 血缘预检 / 同步调试 / 报告重跑 / 套件 / 演示初始化 / JUnit / Webhook 门禁"]
 
     API --> BgTask["BackgroundTasks + APScheduler<br/>独立 SessionLocal() + 僵尸任务自愈 + 飞书/钉钉告警"]
     BgTask --> Engine["纯 Python 执行引擎 (app/engine/)<br/>Context&回显&动态函数 → 多协议Executor&PathParams → Extractor → 6维Assertion → Sanitizer → Lineage DAG / cURL解析"]
@@ -83,7 +83,7 @@ pip install -r backend/requirements.txt
 cp .env.example .env
 uvicorn app.main:app --app-dir backend --reload
 
-# 2. 运行全部后端单元测试（93 条，零警告，无需外部数据库与外网）
+# 2. 运行全部后端单元测试（95 条，零警告，无需外部数据库与外网）
 PYTHONPATH=backend pytest -W error backend/tests/ -v
 
 # 2B. 可选：使用 Alembic 执行数据库迁移
@@ -104,6 +104,22 @@ npm run dev
   2. **接口管理**：点击「导入文档」（OpenAPI/Swagger/Postman，支持变更 Diff 预览）或「导入 cURL」一键录入接口；点击「AI 生成用例」自动从 `LLM_BASE_URL/models` 拉取模型并可先「试跑一次」，审核勾选后批量入库。
   3. **用例编排**：支持启停开关、一键克隆、多协议 Body（JSON 对象/数组、Form、Multipart、Raw）及变量函数速查，点击「运行全部」或「测试套件并发运行」。
   4. **测试报告**：自动轮询至完成，展开对比请求快照与断言明细，支持一键重跑、历史报告 Diff 对比与 AI 根因诊断缓存。
+
+### CI/CD 质量门禁联动（被测业务仓库部署后自动回归）
+
+平台内置零外部依赖的门禁脚本 [deploy/ci-quality-gate.sh](./deploy/ci-quality-gate.sh) 与跨仓库 GitHub Actions 流水线模板 [deploy/paw-planet-deploy-and-test.yml.example](./deploy/paw-planet-deploy-and-test.yml.example)，支持被测业务项目在 `git push main` 后自动完成 **「SSH 更新部署 → 等待健康检查就绪 → Webhook 触发回归（支持按 `suite_ids` 跑冒烟套件）→ 轮询状态 → 拉取并归档 JUnit XML → 存在失败用例则阻断 CI 标红」** 全闭环。
+
+本地或 CI 中可直接执行门禁脚本验证：
+
+```bash
+TEST_PLATFORM_URL="https://你的测试平台域名" \
+TEST_PROJECT_ID=2 \
+TEST_ENV_ID=2 \
+WEBHOOK_TOKEN="你的WEBHOOK_TOKEN" \
+TARGET_HEALTH_URL="https://被测业务域名/api/v1/health" \
+./deploy/ci-quality-gate.sh
+# 可选：指定 TEST_SUITE_IDS="1,2" 仅执行冒烟/核心回归套件
+```
 
 ---
 
@@ -146,7 +162,7 @@ npm run dev
 
 10. **动态拉取 `/models` 的跨厂商格式差异、非对话模型噪声与 `pytest` 收集警告治理**
     - **现象**：自动请求 `LLM_BASE_URL/models` 时，OpenAI/百炼/SiliconFlow 会混入大量 `embedding`/`rerank`/`tts`/`whisper`/`dall-e` 等非对话模型，Ollama 返回 `{"models": [{"name": ...}]}` 而非标准 `data[].id`，部分私有中转站禁用 `/models`（404）或高延迟阻塞前端抽屉；此外在测试文件中直接 `from app.models.test_case import TestCase` 会触发 `PytestCollectionWarning`（因类名以 `Test` 开头且含 `__init__`）。
-    - **解决**：`fetch_remote_models()` 统一兼容多种响应结构，加入非对话模型关键词过滤（含全过滤兜底避免误杀私有模型）、键绑定 `(base_url, key_sha256_prefix)` 的 5 分钟线程安全 TTL 缓存、`5s` 短超时 + SSRF 校验以及失败无感降级回 `.env` 配置；测试文件规范导入方式并在验证时强制启用 `pytest -W error`，确保全量 93 条单测零警告通过。
+    - **解决**：`fetch_remote_models()` 统一兼容多种响应结构，加入非对话模型关键词过滤（含全过滤兜底避免误杀私有模型）、键绑定 `(base_url, key_sha256_prefix)` 的 5 分钟线程安全 TTL 缓存、`5s` 短超时 + SSRF 校验以及失败无感降级回 `.env` 配置；测试文件规范导入方式并在验证时强制启用 `pytest -W error`，确保全量单测零警告通过。
 
 11. **嵌套 JSONPath 幻觉拍平（`$.data.refresh_token` vs `$.data.tokens.refresh_token`）与契约偏差自愈**
     - **现象**：真实登录接口返回 `{"data": {"tokens": {"access_token": "...", "refresh_token": "..."}}}`，AI 却生成了拍平路径断言 `$.data.refresh_token exists: true` 导致执行失败；另外当后端文档与真实实现存在状态码/报错字段偏差时，仅凭静态文档批量生成的用例命中率低。
@@ -164,6 +180,10 @@ npm run dev
     - **现象**：`POST /auth/register`、`POST /users`、`POST /orgs` 等含唯一性约束（`email`/`phone`/`username`/`slug`）的接口，首次跑通后第 2/3 次回归或反复白盒试跑就会撞 400/409；若改用 `{{$random_email}}` 动态函数，又无法在断言 `expected` 中再次引用 `{{$random_email}}`（每次渲染都会生成新邮箱导致必败）。
     - **解决**：打通“白盒试跑 + 执行回显 + Prompt 约束”三层防冲突方案——① 白盒探针针对非登录 `POST` 自动将静态 `email`/`phone`/`username` 示例替换为动态唯一值，对登录/刷新接口自动绑定环境变量及接力会话值；② Prompt 强制所有非登录 `POST` 创建/注册用例的唯一字段使用引擎内置动态函数；③ `CaseExecutor` 在单用例断言阶段瞬态注入本次渲染后的请求顶层字段 `{{_req_<field>}}`（不污染共享上下文，且血缘分析自动忽略），支持 `$.data.email eq "{{_req_email}}"` 精准回显校验，确保重复回归 100 次零冲突。
 
+15. **全站 JWT 下跨仓库 CI/CD 质量门禁鉴权断层、低配服务器构建卡顿与同机 SSRF 治理**
+    - **现象**：开启 `AUTH_ENABLED=true` 上云后，被测业务仓库的 GitHub Actions 仅持 `X-Webhook-Token` 只能调用 `/api/webhook/trigger/{project_id}` 触发任务，无法访问受 JWT 保护的 `/api/tasks/{task_id}` 轮询状态和导出 JUnit XML，导致只能“发后即忘”而无法做红绿灯质量门禁；同时在 2核2G 云服务器同机部署时，全量 `docker compose up -d --build` 易因 `vite build` 内存紧张耗时过长，且被测环境若填内网 IP 会触发 `SSRF_BLOCK_PRIVATE_IPS` 拦截。
+    - **解决**：① 在 `webhook.py` 抽取 `verify_webhook_token` 公共依赖，新增免 JWT 的 `GET /api/webhook/tasks/{task_id}`（返回轻量 `ExecutionTaskSummary`）与 `GET /api/webhook/tasks/{task_id}/junit.xml`，并让触发接口支持可选 `suite_ids` 冒烟套件回归，补充 `test_webhook_ci.py` 覆全场景；② 沉淀零依赖门禁脚本 `deploy/ci-quality-gate.sh` 与跨仓库模板 `deploy/paw-planet-deploy-and-test.yml.example`（部署后先探测 `/health` 就绪再触发回归，避免测到旧版本或未就绪容器）；③ 同机部署统一走公网 HTTPS 域名规避内网 SSRF，仅改后端时用 `docker compose up -d --build backend` 实现秒级热更新。
+
 ---
 
 ## 项目文档导航
@@ -171,4 +191,5 @@ npm run dev
 - [SPEC.md](./SPEC.md)：完整核心技术方案（目录规范、表结构、引擎与 AI 设计、API 契约）
 - [ROADMAP.md](./ROADMAP.md)：分步开发路线图与验收/面试复盘清单（V1.0 阶段 0~5、V2.0 阶段 6~8 与 V3.0 阶段 9 已全部完成）
 - [deploy/DEPLOY_SSL.md](./deploy/DEPLOY_SSL.md)：云服务器 2核2G 生产部署、宿主机 Nginx 反代与 Let's Encrypt 免费 HTTPS/SSL 自动续期指南
+- [deploy/ci-quality-gate.sh](./deploy/ci-quality-gate.sh) & [deploy/paw-planet-deploy-and-test.yml.example](./deploy/paw-planet-deploy-and-test.yml.example)：跨仓库 CI/CD 质量门禁脚本与 GitHub Actions 自动部署+回归流水线模板
 - [AGENTS.md](./AGENTS.md)：AI 导师带教协作规则与技术红线
